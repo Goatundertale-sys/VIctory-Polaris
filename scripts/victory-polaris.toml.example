@@ -1,0 +1,8 @@
+# Configuracao Polaris RX 580 integrada em C:\Games\VItoriaBr
+# Reutiliza os 25.689 shaders Polaris + VMC2 mesh-compute ja compilados em D:\victory-polaris\cache
+# e preserva integralmente o save e settings.xml originais de C:\Games\VItoriaBr\victory-data\data.
+[paths]
+game_dir = 'C:\Games\VItoriaBr\victory-data\game'
+cache_dir = 'D:\victory-polaris\cache'
+data_dir = 'C:\Games\VItoriaBr\victory-data\data'
+test_titles = []
