@@ -666,12 +666,73 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
+/// Disables `VirtualProtect(PAGE_READONLY)` page-guard write trapping on view
+/// memory (`VICTORY_NO_PAGE_GUARDS=1`). Intended for CPU emulators such as
+/// Intel SDE where frequent read-only write faults via VEH can trigger
+/// `inconsistent instrumentation` crashes. Write-watched memory still uses
+/// `GetWriteWatch`; unguarded view memory returns `None` from `writes`/`guard`
+/// so callers refresh safely via `ReadProcessMemory`.
+pub(crate) fn no_page_guards() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_NO_PAGE_GUARDS").is_some_and(|v| v == "1"))
+}
+
+const SDE_CHANGE_RING_CAP: usize = 512;
+
+/// Monotonic sequence of title memory remappings / writes recorded while
+/// `VICTORY_NO_PAGE_GUARDS=1` so `Shadow` can tell whether an unrelated
+/// streaming remap overlapped its own address range.
+static SDE_CHANGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SDE_CHANGE_RING: Mutex<[(usize, usize, u64); SDE_CHANGE_RING_CAP]> =
+    Mutex::new([(0, 0, 0); SDE_CHANGE_RING_CAP]);
+
+/// Records that `[at, at + len)` in title memory was remapped, split, unmapped,
+/// or written by the runtime (only active when `no_page_guards()` is set).
+fn sde_record_change(at: usize, len: usize) {
+    if !no_page_guards() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let mut ring = SDE_CHANGE_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = SDE_CHANGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    ring[(seq as usize) % SDE_CHANGE_RING_CAP] = (at, end, seq);
+}
+
+/// Current per-range change sequence for `VICTORY_NO_PAGE_GUARDS=1`.
+pub(crate) fn sde_change_seq() -> u64 {
+    SDE_CHANGE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether any title memory change recorded after `seq` overlapped `[from, to)`.
+pub(crate) fn sde_changed_since(seq: u64, from: usize, to: usize) -> bool {
+    let now = SDE_CHANGE_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    if now == seq {
+        return false;
+    }
+    if now.saturating_sub(seq) >= SDE_CHANGE_RING_CAP as u64 {
+        return true;
+    }
+    let ring = SDE_CHANGE_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let latest = SDE_CHANGE_SEQ.load(std::sync::atomic::Ordering::Acquire);
+    if latest.saturating_sub(seq) >= SDE_CHANGE_RING_CAP as u64 {
+        return true;
+    }
+    for s in (seq + 1)..=latest {
+        let (a, b, entry_seq) = ring[(s as usize) % SDE_CHANGE_RING_CAP];
+        if entry_seq != s || (a < to && b > from) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    let guarded = guarded && !no_page_guards();
     // Guarding asks Windows about the pages and protects them: a lazy view
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
@@ -1378,6 +1439,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    sde_record_change(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -1967,6 +2029,9 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    if no_page_guards() {
+        return None;
+    }
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -2526,6 +2591,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    sde_record_change(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2557,6 +2623,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    if no_page_guards() {
+        for (at, n) in crate::inplace::views_of_section(section, offset, len) {
+            sde_record_change(at, n);
+        }
+        return;
+    }
     if !view_guard() {
         return;
     }
@@ -2584,6 +2656,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    sde_record_change(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -2828,6 +2901,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    sde_record_change(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {

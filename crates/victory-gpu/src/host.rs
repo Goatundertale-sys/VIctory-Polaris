@@ -10681,6 +10681,10 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
+        // Prevent Windows Desktop Window Manager from replacing the game window
+        // with a "(Not Responding)" ghost window during slow loading / SDE frames.
+        // SAFETY: process-wide Win32 user32 hint with no invariants.
+        unsafe { DisableProcessWindowsGhosting() };
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
             None => window(width, height)?,

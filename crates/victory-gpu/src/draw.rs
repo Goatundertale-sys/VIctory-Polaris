@@ -773,7 +773,7 @@ impl<T> HeapRanges<T> {
 
 #[cfg(test)]
 mod heap_range_tests {
-    use super::{HEAP_ROUND, HeapRanges};
+    use super::{HeapRanges, heap_round};
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -786,9 +786,10 @@ mod heap_range_tests {
         for slot in (0..SLOTS).step_by(3) {
             ranges.set(slot, Some(((), 0, 1)));
         }
-        let parts = HEAP_ROUND as u32;
-        for pass in 1..=HEAP_ROUND {
-            let part = (pass % HEAP_ROUND) as u32;
+        let round = heap_round();
+        let parts = round as u32;
+        for pass in 1..=round {
+            let part = (pass % round) as u32;
             ranges.forget_part(part, parts);
             for slot in (0..SLOTS).step_by(3).filter(|slot| slot % parts == part) {
                 assert!(ranges.0[slot as usize].is_none(), "slot {slot} not forgotten");

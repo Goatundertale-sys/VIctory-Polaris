@@ -105,6 +105,66 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Under `VICTORY_NO_PAGE_GUARDS=1`: coalesced ranges `[from, to)` of
+    /// large unguarded (`NOT_WATCHED`) view memory already refreshed during
+    /// `(frame, sde_change_seq)`, so repeated submissions in the same frame
+    /// do not re-read and re-upload gigabytes of static pools 15-30x per frame.
+    sde_frame_seen: Mutex<(u64, u64, Vec<(usize, usize)>)>,
+    /// Under `VICTORY_NO_PAGE_GUARDS=1`: per-64 KiB piece state for unguarded
+    /// cached mirrors (`!self.mapped`). Tracking static streaks per 64 KiB
+    /// piece (instead of whole-buffer) lets the ~98% static geometry pieces of
+    /// a huge heap stay untouched in RAM/pagefile while the ~2% hot pieces
+    /// still diff every frame.
+    sde_pieces: Mutex<Vec<SdePiece>>,
+}
+
+#[derive(Clone, Copy)]
+struct SdePiece {
+    /// Last frame this 64 KiB piece was scanned/copied (`u32::MAX` = never / invalidated).
+    last_frame: u32,
+    /// Consecutive distinct frames where this 64 KiB piece had 0 changed bytes.
+    clean_streak: u16,
+    /// Bit 0: piece has been copied into `self.data` at least once.
+    flags: u16,
+    /// `watch::sde_change_seq()` captured before the last scan of this piece.
+    last_seq: u64,
+}
+
+impl SdePiece {
+    const INIT: u16 = 1;
+    const UNSEEN: Self = Self {
+        last_frame: u32::MAX,
+        clean_streak: 0,
+        flags: 0,
+        last_seq: 0,
+    };
+}
+
+/// Base frame interval between full `ReadProcessMemory` diff scans of a 64 KiB
+/// piece that tested byte-identical for 2+ consecutive frames under
+/// `VICTORY_NO_PAGE_GUARDS=1` (`VICTORY_SDE_STATIC_POLL`, default `8`; `0` or
+/// `1` scans every frame).
+fn sde_static_poll() -> u32 {
+    static POLL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *POLL.get_or_init(|| {
+        std::env::var("VICTORY_SDE_STATIC_POLL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(8)
+    })
+}
+
+/// Maximum backoff interval (in frames) for ultra-static 64 KiB pieces
+/// (`VICTORY_SDE_STATIC_MAX`, default `32`).
+fn sde_static_max() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_SDE_STATIC_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(32)
+            .max(1)
+    })
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3400,6 +3460,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            sde_frame_seen: Mutex::new((u64::MAX, 0, Vec::new())),
+            sde_pieces: Mutex::default(),
         }
     }
 
@@ -4167,11 +4229,14 @@ impl Shadow {
         if from >= to {
             return true;
         }
-        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
-            return false;
-        }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return false;
+        }
+        if self.sde_range_seen(from, to) {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -4190,6 +4255,208 @@ impl Shadow {
     fn ranged(&self, from: usize, to: usize) -> u64 {
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+
+    /// Minimum unguarded range size eligible for per-frame SDE dedup and
+    /// diff-only updates (`64 KiB`). Smaller dynamic buffers (CBVs,
+    /// indirect args) are still refreshed on every submission.
+    const SDE_DEDUP_MIN: usize = 64 << 10;
+
+    fn range_covered(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+        ranges.iter().any(|&(a, b)| a <= from && to <= b)
+    }
+
+    fn record_range(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        ranges.push((from, to));
+        ranges.sort_unstable();
+        let mut out = 0usize;
+        for i in 0..ranges.len() {
+            let (a, b) = ranges[i];
+            if out > 0 && a <= ranges[out - 1].1 {
+                ranges[out - 1].1 = ranges[out - 1].1.max(b);
+            } else {
+                ranges[out] = (a, b);
+                out += 1;
+            }
+        }
+        ranges.truncate(out);
+    }
+
+    fn subtract_range(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+        if from >= to || ranges.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(ranges.len() + 1);
+        for &(a, b) in ranges.iter() {
+            if b <= from || a >= to {
+                out.push((a, b));
+            } else {
+                if a < from {
+                    out.push((a, from));
+                }
+                if to < b {
+                    out.push((to, b));
+                }
+            }
+        }
+        *ranges = out;
+    }
+
+    fn sde_piece_skip(piece: SdePiece, piece_idx: usize, frame32: u32, poll: u32, max_poll: u32, abs_a: usize, abs_b: usize) -> bool {
+        if piece.flags & SdePiece::INIT == 0 || piece.last_frame == u32::MAX {
+            return false;
+        }
+        if crate::watch::sde_changed_since(piece.last_seq, abs_a, abs_b) {
+            return false;
+        }
+        if piece.last_frame == frame32 {
+            return true;
+        }
+        if poll <= 1 || piece.clean_streak < 2 {
+            return false;
+        }
+        let mult: u32 = match piece.clean_streak {
+            2 => 1,
+            3 => 2,
+            _ => 4,
+        };
+        let base_wait = poll.saturating_mul(mult).min(max_poll.max(poll));
+        // Stagger static re-polls across 8 frames so thousands of static blocks
+        // never re-scan in a single burst frame.
+        let wait = base_wait.saturating_add((piece_idx as u32) & 7);
+        frame32.saturating_sub(piece.last_frame) < wait
+    }
+
+    fn sde_range_seen(&self, from: usize, to: usize) -> bool {
+        if !crate::watch::no_page_guards()
+            || self.mapped
+            || to.saturating_sub(from) < Self::SDE_DEDUP_MIN
+            || self.watched.load(Ordering::Relaxed) != NOT_WATCHED
+        {
+            return false;
+        }
+        let frame = crate::frame::current();
+        let seen = self.sde_frame_seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.0 == frame
+            && Self::range_covered(&seen.2, from, to)
+            && !crate::watch::sde_changed_since(seen.1, from, to)
+    }
+
+    fn sde_mark_seen(&self, from: usize, to: usize, seq: u64) {
+        if !crate::watch::no_page_guards() || self.mapped || to.saturating_sub(from) < Self::SDE_DEDUP_MIN {
+            return;
+        }
+        let frame = crate::frame::current();
+        let mut seen = self.sde_frame_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0 != frame {
+            seen.0 = frame;
+            seen.1 = seq;
+            seen.2.clear();
+        } else if seen.1 != seq {
+            let old_seq = seen.1;
+            seen.2.retain(|&(a, b)| !crate::watch::sde_changed_since(old_seq, a, b));
+            seen.1 = seq;
+        }
+        Self::record_range(&mut seen.2, from, to);
+    }
+
+    /// Under `VICTORY_NO_PAGE_GUARDS=1` on a cached host mirror (`!self.mapped`):
+    /// tracks staticness per 64 KiB piece so unchanged pieces of large heaps
+    /// skip `ReadProcessMemory` completely (preventing RAM/pagefile thrashing),
+    /// while hot pieces diff 64 KiB chunks against `self.data` and upload only
+    /// changed subranges.
+    fn copy_sde_diff(&self, from: usize, to: usize, seq: u64) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        let frame32 = crate::frame::current().min((u32::MAX - 1) as u64) as u32;
+        let poll = sde_static_poll();
+        let max_poll = sde_static_max();
+        let (rel_from, rel_to) = (from - start, to - start);
+        let piece_count = (self.len as usize).div_ceil(PIECE);
+        let mut pieces = self.sde_pieces.lock().unwrap_or_else(|e| e.into_inner());
+        if pieces.len() < piece_count {
+            pieces.resize(piece_count, SdePiece::UNSEEN);
+        }
+        let mut scratch: Vec<u8> = Vec::new();
+        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut uploaded = 0usize;
+        let total_len = self.len as usize;
+        for_pieces_of(rel_from, rel_to, |a, b| {
+            let len = b - a;
+            let idx = a / PIECE;
+            let is_full_piece = (a % PIECE == 0) && (len == PIECE || b == total_len);
+            let abs_a = start + a;
+            let abs_b = start + b;
+            let st = pieces[idx];
+            if is_full_piece && Self::sde_piece_skip(st, idx, frame32, poll, max_poll, abs_a, abs_b) {
+                return;
+            }
+            if st.flags & SdePiece::INIT == 0 && is_full_piece {
+                // First time copying this 64 KiB piece: write straight into `self.data`.
+                // SAFETY: `[a, b)` lies inside the cached CPU-side staging buffer.
+                crate::host::copy_mapped(unsafe { self.data.add(a) }, abs_a as *const u8, len, false);
+                self.changed(a, b);
+                dirty_runs.push((a, b));
+                uploaded += len;
+                pieces[idx] = SdePiece {
+                    last_frame: frame32,
+                    clean_streak: 0,
+                    flags: SdePiece::INIT,
+                    last_seq: seq,
+                };
+                return;
+            }
+            if scratch.is_empty() {
+                scratch.resize(PIECE, 0);
+            }
+            let buf = &mut scratch[..len];
+            crate::host::copy_mapped(buf.as_mut_ptr(), abs_a as *const u8, len, false);
+            // SAFETY: `[a, b)` lies inside the cached CPU-side staging buffer.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(a), len) };
+            let Some(first) = first_difference(held, buf) else {
+                if is_full_piece {
+                    let new_streak = if st.last_frame != frame32 {
+                        st.clean_streak.saturating_add(1)
+                    } else {
+                        st.clean_streak
+                    };
+                    pieces[idx] = SdePiece {
+                        last_frame: frame32,
+                        clean_streak: new_streak,
+                        flags: SdePiece::INIT,
+                        last_seq: seq,
+                    };
+                }
+                return;
+            };
+            let last = last_difference(held, buf).unwrap_or(len - 1) + 1;
+            held[first..last].copy_from_slice(&buf[first..last]);
+            self.changed(a + first, a + last);
+            dirty_runs.push((a + first, a + last));
+            uploaded += last - first;
+            if is_full_piece {
+                pieces[idx] = SdePiece {
+                    last_frame: frame32,
+                    clean_streak: 0,
+                    flags: SdePiece::INIT,
+                    last_seq: seq,
+                };
+            } else {
+                pieces[idx].clean_streak = 0;
+                pieces[idx].last_frame = u32::MAX;
+            }
+        });
+        drop(pieces);
+        if !dirty_runs.is_empty() && self.card.is_some() {
+            self.card_changed_runs(dirty_runs.into_iter());
+        }
+        uploaded
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4212,14 +4479,26 @@ impl Shadow {
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
         }
+        if self.sde_range_seen(from, to) {
+            return 0;
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        let seq = crate::watch::sde_change_seq();
+        let copied = if crate::watch::no_page_guards()
+            && !self.mapped
+            && to.saturating_sub(from) >= Self::SDE_DEDUP_MIN
+        {
+            self.copy_sde_diff(from, to, seq)
+        } else {
+            self.copy(from, to)
+        };
+        self.sde_mark_seen(from, to, seq);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
-        to - from
+        copied
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
@@ -4393,6 +4672,21 @@ impl Shadow {
             bits[page / 64] |= 1 << (page % 64);
         }
         self.landing.store(true, Ordering::Release);
+        if crate::watch::no_page_guards() {
+            let (abs_from, abs_to) = (self.start as usize + from, self.start as usize + to);
+            let mut seen = self.sde_frame_seen.lock().unwrap_or_else(|e| e.into_inner());
+            Self::subtract_range(&mut seen.2, abs_from, abs_to);
+            drop(seen);
+            let mut pieces = self.sde_pieces.lock().unwrap_or_else(|e| e.into_inner());
+            if !pieces.is_empty() {
+                let lo = from / PIECE;
+                let hi = to.div_ceil(PIECE).min(pieces.len());
+                for p in &mut pieces[lo..hi] {
+                    p.clean_streak = 0;
+                    p.last_frame = u32::MAX;
+                }
+            }
+        }
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -4543,6 +4837,17 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
+        self.sde_frame_seen.lock().unwrap_or_else(|e| e.into_inner()).2.clear();
+        let mut pieces = self.sde_pieces.lock().unwrap_or_else(|e| e.into_inner());
+        if !pieces.is_empty() {
+            let lo = from / PIECE;
+            let hi = to.div_ceil(PIECE).min(pieces.len());
+            for p in &mut pieces[lo..hi] {
+                p.clean_streak = 0;
+                p.last_frame = u32::MAX;
+            }
+        }
+        drop(pieces);
         self.card_changed(from, to);
     }
 
@@ -6084,6 +6389,77 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod sde_dedup_tests {
+    use super::Shadow;
+
+    #[test]
+    fn subtract_range_splits_and_trims() {
+        let mut ranges = vec![(100, 500)];
+        Shadow::subtract_range(&mut ranges, 200, 300);
+        assert_eq!(ranges, vec![(100, 200), (300, 500)]);
+        Shadow::subtract_range(&mut ranges, 50, 150);
+        assert_eq!(ranges, vec![(150, 200), (300, 500)]);
+        Shadow::subtract_range(&mut ranges, 350, 600);
+        assert_eq!(ranges, vec![(150, 200), (300, 350)]);
+    }
+
+    #[test]
+    fn sde_dedup_skips_same_frame_and_invalidates_only_on_overlap() {
+        if !crate::watch::no_page_guards() {
+            return;
+        }
+        const LEN: usize = 512 << 10;
+        let mut title = vec![0x5Au8; LEN];
+        let mut side = vec![0u8; LEN];
+        let base = title.as_ptr() as usize;
+        let copy = Shadow::unbacked(base as u64, side.as_mut_ptr(), LEN as u64, false);
+        copy.watched.store(super::NOT_WATCHED, std::sync::atomic::Ordering::Relaxed);
+
+        // First update initializes the host copy.
+        assert_eq!(copy.update(base, LEN), LEN);
+        assert_eq!(side[0], 0x5A);
+        // Same-frame repeat is skipped without copying.
+        assert!(copy.nothing_new(base, LEN));
+        assert_eq!(copy.update(base, LEN), 0);
+
+        // An unrelated memory event outside `[base, base + LEN)` does NOT invalidate it.
+        crate::watch::title_memory_written(base.wrapping_add(LEN + 0x10_0000), 4096, true);
+        assert!(copy.nothing_new(base, LEN));
+
+        // An overlapping memory event invalidates and re-diffs only changed bytes.
+        title[1234] = 0x99;
+        crate::watch::title_memory_written(base, 4096, true);
+        assert!(!copy.nothing_new(base, LEN));
+        assert_eq!(copy.update(base, LEN), 1);
+        assert_eq!(side[1234], 0x99);
+    }
+
+    #[test]
+    fn sde_piece_backoff_and_stagger_work() {
+        let seq = crate::watch::sde_change_seq();
+        let mut piece = super::SdePiece {
+            last_frame: 100,
+            clean_streak: 2,
+            flags: super::SdePiece::INIT,
+            last_seq: seq,
+        };
+        // Piece index 0: wait = 8 + 0 = 8 frames.
+        assert!(Shadow::sde_piece_skip(piece, 0, 107, 8, 32, 0x10000, 0x20000));
+        assert!(!Shadow::sde_piece_skip(piece, 0, 108, 8, 32, 0x10000, 0x20000));
+        // Piece index 5: staggered by +5 -> wait = 13 frames.
+        assert!(Shadow::sde_piece_skip(piece, 5, 112, 8, 32, 0x10000, 0x20000));
+        assert!(!Shadow::sde_piece_skip(piece, 5, 113, 8, 32, 0x10000, 0x20000));
+        // Clean streak >= 4 backs off up to max_poll (32) + stagger.
+        piece.clean_streak = 4;
+        assert!(Shadow::sde_piece_skip(piece, 0, 131, 8, 32, 0x10000, 0x20000));
+        assert!(!Shadow::sde_piece_skip(piece, 0, 132, 8, 32, 0x10000, 0x20000));
+        // Poll == 1 disables cross-frame skipping while still skipping same-frame.
+        assert!(Shadow::sde_piece_skip(piece, 0, 100, 1, 32, 0x10000, 0x20000));
+        assert!(!Shadow::sde_piece_skip(piece, 0, 101, 1, 32, 0x10000, 0x20000));
     }
 }
 

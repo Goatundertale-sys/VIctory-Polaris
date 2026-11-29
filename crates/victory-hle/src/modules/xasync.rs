@@ -495,6 +495,7 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
+    skip_do_work: bool,
     done: Mutex<bool>,
     finished: Condvar,
 }
@@ -563,7 +564,7 @@ pub fn XAsyncBegin(
     block: *mut AsyncBlock,
     context: *mut c_void,
     identity: *const c_void,
-    _identity_name: *const u8,
+    identity_name: *const u8,
     provider: Option<Provider>,
 ) -> HRESULT {
     let Some(provider) = provider else {
@@ -572,6 +573,23 @@ pub fn XAsyncBegin(
     if block.is_null() {
         return E_INVALIDARG;
     }
+    let skip_do_work = if identity_name.is_null() {
+        false
+    } else {
+        // SAFETY: title-provided NUL-terminated ASCII identity name.
+        let name = unsafe { std::ffi::CStr::from_ptr(identity_name.cast()) }
+            .to_str()
+            .unwrap_or_default();
+        if name.starts_with("XblAchievements") {
+            tracing::warn!(
+                identity_name = name,
+                "bypassing offline Xbox Live achievement async work (OP_DO_WORK)"
+            );
+            true
+        } else {
+            false
+        }
+    };
     if let Some(left) = call(block) {
         // Calls are filed by block address, and one that succeeded stays
         // filed until its result is taken. A title that never takes it and
@@ -593,6 +611,7 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
+        skip_do_work,
         done: Mutex::new(false),
         finished: Condvar::new(),
     });
@@ -621,6 +640,8 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
         }
         let hr = if canceled {
             E_ABORT
+        } else if call.skip_do_work {
+            super::xuser::FAILED_TO_GET_TOKEN
         } else {
             call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
         };

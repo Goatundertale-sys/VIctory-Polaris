@@ -230,6 +230,19 @@ pub fn run(
                 cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
             }
         }
+    } else if matches!(console, Console::SeriesS)
+        && std::env::var("VICTORY_SERIES_S_TEMPORAL").as_deref() == Ok("1")
+    {
+        let scale = std::env::var("VICTORY_SERIES_S_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok());
+        let applied = native_1440p::prepare_series_s_temporal(&mut prepared, scale)
+            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
+        let tag = (applied * 10000.0).round() as u32;
+        println!(
+            "display        Series S native 1080p UI, temporal renderer 6 (FSR4 bypassed, scale {applied:.4})"
+        );
+        cfg.cache_subdir(&format!("images/series-s-temporal-{tag}"))?
     } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {

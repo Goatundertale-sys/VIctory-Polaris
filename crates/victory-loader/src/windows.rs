@@ -10,8 +10,13 @@ use std::sync::atomic::AtomicU64;
 use anyhow::{Context, Result, bail};
 use victory_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect,
+    VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
@@ -376,6 +381,108 @@ impl LoadedImage {
         Some(unsafe { main(self.module, reason, reserved) })
     }
 
+    /// When `VICTORY_WATCHDOG_SECS=<N>` (> 30) is set (e.g. under Intel SDE
+    /// where a slow emulated CPU transition can exceed the console's 30 s
+    /// heartbeat watchdog), relaxes the 30-second countdown immediates in the
+    /// mapped in-memory image after verifying exact instruction signatures.
+    /// The on-disk title binary is never modified.
+    fn relax_watchdog_if_requested(&self) {
+        let Some(secs) = std::env::var("VICTORY_WATCHDOG_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&s| s > 30)
+        else {
+            return;
+        };
+        let secs = secs.min(3600);
+        const REGION_START: usize = 0x2215_a60;
+        const REGION_END: usize = 0x2215_de0;
+        const SLEEP_1000: [u8; 5] = [0xb9, 0xe8, 0x03, 0x00, 0x00];
+        const SLEEP_RVAS: [usize; 2] = [0x2215_b01, 0x2215_ca6];
+        const CRASH_SIG_RVA: usize = 0x2215_c2e;
+        const CRASH_SIG: [u8; 19] = [
+            0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xd0, 0xc7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0,
+            0xcc,
+        ];
+        const MOV30_SITES: [(usize, u8); 9] = [
+            (0x2215_acc, 0xbd),
+            (0x2215_b3a, 0xbd),
+            (0x2215_b62, 0xbd),
+            (0x2215_bfd, 0xbd),
+            (0x2215_c64, 0xbb),
+            (0x2215_cde, 0xbd),
+            (0x2215_d06, 0xbd),
+            (0x2215_d67, 0xbd),
+            (0x2215_d78, 0xb8),
+        ];
+
+        let base = self.base();
+        let region_addr = base + REGION_START;
+        let region_len = REGION_END - REGION_START;
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                region_addr as *const c_void,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 || mbi.State != MEM_COMMIT {
+            return;
+        }
+        let region_avail = (mbi.BaseAddress as usize)
+            .saturating_add(mbi.RegionSize)
+            .saturating_sub(region_addr);
+        if region_avail < region_len {
+            return;
+        }
+
+        // SAFETY: verified committed and mapped inside this image.
+        let bytes = unsafe { std::slice::from_raw_parts(region_addr as *const u8, region_len) };
+        let matches_at = |rva: usize, expected: &[u8]| -> bool {
+            let off = rva - REGION_START;
+            bytes.get(off..off + expected.len()) == Some(expected)
+        };
+        if !SLEEP_RVAS.iter().all(|&rva| matches_at(rva, &SLEEP_1000))
+            || !matches_at(CRASH_SIG_RVA, &CRASH_SIG)
+            || !MOV30_SITES
+                .iter()
+                .all(|&(rva, op)| matches_at(rva, &[op, 0x1e, 0x00, 0x00, 0x00]))
+        {
+            tracing::warn!("VICTORY_WATCHDOG_SECS set, but watchdog signature did not match; leaving image untouched");
+            return;
+        }
+
+        let patch_start = base + MOV30_SITES[0].0;
+        let patch_len = (MOV30_SITES[MOV30_SITES.len() - 1].0 + 5) - MOV30_SITES[0].0;
+        let mut old = 0u32;
+        // SAFETY: patching verified immediate operands before any title thread executes them.
+        if unsafe {
+            VirtualProtect(
+                patch_start as *const c_void,
+                patch_len,
+                PAGE_EXECUTE_READWRITE,
+                &mut old,
+            )
+        } == 0
+        {
+            tracing::warn!("VICTORY_WATCHDOG_SECS: VirtualProtect failed");
+            return;
+        }
+        let replacement = secs.to_le_bytes();
+        for &(rva, _) in &MOV30_SITES {
+            let imm = (base + rva + 1) as *mut u8;
+            unsafe { std::ptr::copy_nonoverlapping(replacement.as_ptr(), imm, 4) };
+        }
+        unsafe {
+            FlushInstructionCache(GetCurrentProcess(), patch_start as *const c_void, patch_len);
+            let mut ignored = 0u32;
+            VirtualProtect(patch_start as *const c_void, patch_len, old, &mut ignored);
+        }
+        eprintln!("watchdog       relaxed 30 s -> {secs} s (VICTORY_WATCHDOG_SECS)");
+        tracing::warn!(secs, "relaxed title 30 s hang watchdog in memory (VICTORY_WATCHDOG_SECS)");
+    }
+
     /// Starts the title: on a new thread with the stack size from the image
     /// header, attaches `dlls` in order (see [`Self::attach`]), runs the
     /// image's TLS callbacks (`DLL_PROCESS_ATTACH`), then its original entry
@@ -390,6 +497,7 @@ impl LoadedImage {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
         }
+        self.relax_watchdog_if_requested();
         let stack = usize::try_from(self.info.stack_reserve)
             .unwrap_or(usize::MAX)
             .max(1 << 20);

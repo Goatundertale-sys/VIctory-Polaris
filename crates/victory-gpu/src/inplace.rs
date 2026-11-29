@@ -1522,4 +1522,18 @@ pub(crate) mod tests {
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
     }
+
+    /// Manual hardware probe on the active GPU adapter (e.g. RX 580) to verify
+    /// `OpenExistingHeapFromAddress1` and `OpenExistingHeapFromFileMapping` support.
+    #[test]
+    #[ignore]
+    fn rx580_hardware_inplace_probe() {
+        let Some(host) = crate::host::host() else {
+            panic!("host D3D12 device unavailable");
+        };
+        let p = probe(&host.device, &|| host.video_memory(), 0);
+        for line in &p.lines {
+            println!("[RX580-INPLACE] {line}");
+        }
+    }
 }

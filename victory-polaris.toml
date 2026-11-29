@@ -1,0 +1,7 @@
+# Configuracao Victory Polaris RX 580 (Xeon Ivy Bridge + Intel SDE + 16 GB RAM)
+# Cache e dados ficam FORA da arvore Git (exigencia da asset-policy do VIctory), em E:\victory-polaris-data.
+[paths]
+game_dir = 'E:\GTA6.Xbox.v1.0.2.1-CYBERLEEK'
+cache_dir = 'E:\victory-polaris-data\cache'
+data_dir = 'E:\victory-polaris-data\data'
+test_titles = []

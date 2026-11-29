@@ -187,6 +187,38 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
+/// Keeps the Xbox Series S profile (native 1080p output/UI and lighter Series S
+/// quality/memory presets) while steering `RENDERER_SELECTION` away from
+/// renderer 7 (Shipping FSR4 ACO, which fails on Polaris RX 580) to renderer 6
+/// (the title's built-in temporal upscaler). Optionally overrides
+/// `TEMPORAL_SCALE` (default `2/3` = `1280x720 -> 1920x1080`, or e.g. `0.5` =
+/// `960x540 -> 1920x1080`) without touching the UI/SDR mode tables.
+pub(super) fn prepare_series_s_temporal(image: &mut PreparedImage, scale: Option<f32>) -> Result<f32> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "Series S temporal override is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!(
+        same(&field::<8>(image, RENDERER_SELECTION)?[..], STOCK_RENDERER_SELECTION),
+        "unexpected renderer selection"
+    );
+    // Force renderer 6 (`mov eax, 6; nop; nop; nop`) so Series S uses the
+    // title's own temporal pass instead of loading `amd_fidelityfx_upscaler_xbox.dll`.
+    *field::<8>(image, RENDERER_SELECTION)? = [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90];
+
+    let stock_scale = 2.0f32 / 3.0;
+    let chosen = if let Some(s) = scale {
+        ensure!((0.25..=1.0).contains(&s), "invalid Series S temporal scale {s}");
+        let slot = field::<4>(image, TEMPORAL_SCALE)?;
+        ensure!(*slot == stock_scale.to_le_bytes(), "unexpected Series X/S temporal scene scale");
+        *slot = s.to_le_bytes();
+        s
+    } else {
+        stock_scale
+    };
+    Ok(chosen)
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image
@@ -258,6 +290,23 @@ mod tests {
                 // Patched once, refused.
                 assert!(prepare_upscaler(&mut image, mode).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn patches_series_s_to_temporal_renderer() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        for scale in [None, Some(0.5f32)] {
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            let applied = prepare_series_s_temporal(&mut image, scale).unwrap();
+            assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90]);
+            let expected = scale.unwrap_or(2.0f32 / 3.0);
+            assert!((applied - expected).abs() < 1e-6);
+            assert_eq!(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap(), expected.to_le_bytes());
+            assert!(prepare_series_s_temporal(&mut image, scale).is_err());
         }
     }
 }
