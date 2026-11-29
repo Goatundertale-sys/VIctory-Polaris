@@ -22,12 +22,24 @@ pub struct PreparedImage {
     pub bytes: Vec<u8>,
     /// BLAKE3 of the original bytes: identifies the exact build.
     pub original_hash: blake3::Hash,
+    /// BLAKE3 of the applied Ivy Bridge manifest, if any.
+    pub(crate) ivybridge_manifest_hash: Option<blake3::Hash>,
+    /// Load-time native stub / bit-count patch plan, if an Ivy Bridge v2 manifest was applied.
+    pub(crate) ivybridge_plan: Option<std::sync::Arc<crate::ivybridge_manifest::IvyBridgeLoadPlan>>,
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, unique per original build.
+    /// File name for the patched copy, unique per original build (and Ivy Bridge manifest).
     pub fn file_name(&self) -> String {
-        format!("victory-image-{}.dll", &self.original_hash.to_hex()[..16])
+        if let Some(manifest) = self.ivybridge_manifest_hash {
+            format!(
+                "victory-image-{}-ivybridge-{}.dll",
+                &self.original_hash.to_hex()[..16],
+                &manifest.to_hex()[..16]
+            )
+        } else {
+            format!("victory-image-{}.dll", &self.original_hash.to_hex()[..16])
+        }
     }
 }
 
@@ -110,6 +122,8 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
         info,
         bytes,
         original_hash: blake3::hash(original),
+        ivybridge_manifest_hash: None,
+        ivybridge_plan: None,
     })
 }
 

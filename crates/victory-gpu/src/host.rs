@@ -10418,8 +10418,17 @@ impl Host {
         } else {
             DXGI_PRESENT(0)
         };
-        if planes.is_none()
-            && !crate::streamline::shown_per_frame().gt(&1)
+        let polaris_scene_fmt = swap_format(desc.Format);
+        let polaris_overlay = match (planes, p.composer.as_mut()) {
+            (Some((over, over_state, _, over_fmt)), Some(composer)) => {
+                Some((over, over_state, over_fmt, composer))
+            }
+            _ => None,
+        };
+        let polaris_can_run = (planes.is_none() || polaris_overlay.is_some())
+            && polaris_scene_fmt.is_some()
+            && !crate::streamline::shown_per_frame().gt(&1);
+        if polaris_can_run
             && p.polaris.present_with_polaris(
                 self,
                 &p.swap_chain,
@@ -10427,7 +10436,8 @@ impl Host {
                 texture,
                 state,
                 (width, height),
-                format,
+                polaris_scene_fmt.unwrap(),
+                polaris_overlay,
                 |list, back_buf| {
                     p.panel.draw(self, list, back_buf, (width, height), format);
                     p.notice.draw(self, list, back_buf, (width, height), format);

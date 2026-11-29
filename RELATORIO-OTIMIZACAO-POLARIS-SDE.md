@@ -84,3 +84,46 @@ Do lado de **software** no Victory, os maiores gargalos sem quebra visual já fo
 - **Configuração gráfica do save:** `E:\victory-polaris-data\data\7952987A\storage\settings\settings.xml`
 - **Telemetria e logs:** `E:\victory-polaris-rx580\polaris_telemetry.csv` e `E:\victory-polaris-rx580\log_polaris_sde.txt`
 - **Backups preservados:** `E:\victory-polaris-data\backup-*` e `E:\victory-polaris-data\data-backup-20261128`
+
+---
+
+## 7. Camada Nativa Ivy Bridge (Eliminação Total do Intel SDE no Xeon E5-2650 v2)
+
+Para remover o overhead de CPU e os ~5 GB de JIT/RAM do Intel SDE, foi implementada uma camada nativa em três níveis em `crates/victory-loader` (ativada via `VICTORY_IVYBRIDGE_NATIVE=1` e `VICTORY_IVYBRIDGE_MANIFESTS`, mantendo `JOGAR-POLARIS-SDE.bat` intacto como fallback):
+
+1. **Camada 0 (`ivybridge_rewrite.rs`) — Substituições in-place AVX2 → AVX1 (0 overhead):**
+   - **63.235 pontos** em `game_scarlett_master.exe` (+ **514** nas DLLs do título) reescritos no carregamento para equivalentes AVX1 bit-idênticos de mesmo tamanho (`vpand/vpandn/vpor/vpxor`, `vinserti128/vextracti128`, `vperm2i128`, `vpblendd -> vblendps`, `vpmaskmovd/q -> vmaskmovps/pd`, `vbroadcasti128 -> vbroadcastf128`, `vbroadcastss/vpbroadcastd/vpbroadcastq`, `vpunpck*`).
+2. **Camada 2 (`ivybridge_jit.rs` + `ivybridge_manifest.rs`) — Stubs Nativos W^X no carregamento:**
+   - **329.545 stubs nativos** em `game_scarlett_master.exe` (+ **2.462** nas DLLs) gerados em **215 ms** usando apenas **17,5 MB** de memória executável `PAGE_EXECUTE_READ` (contra ~5 GB de JIT no Intel SDE):
+     - **12.206 stubs** para `LZCNT`/`TZCNT` (incluindo funções leaf fora de `.pdata` que seriam aliases silenciosos de `BSR`/`BSF` no Ivy Bridge; apenas 36 sites de 4 bytes usam `UD2` + tabela VEH);
+     - **316.158 stubs** de instrução única (`BMI1`, `BMI2`, `FMA3`, `MOVBE`, splitter AVX2 2×128-bit, `vpermq`/`vpermpd`/`vpermd`/`vpermps`, `vpbroadcast*`, `vpmovsx*`/`vpmovzx*`, `vpsllv*`/`vpsrlv*`/`vpsravd`, `vpmovmskb`, incluindo fusão de 4 bytes com instrução seguinte e realocação `RIP`-relativa VEX);
+     - **1.181 stubs** pareados (`P`) para pares consecutivos de AVX2 de 4 bytes.
+   - Preservação estrita de `EFLAGS` validada por testes diferenciais executados diretamente no hardware do Xeon (`cargo test --release -p victory-loader ivybridge` — 11/11 OK).
+3. **Camada 1 (`ivybridge_emu.rs`) — Emulador VEH completo com suporte a `XSTATE_AVX` (256-bit YMM):**
+   - Cobre os 0,06% restantes de instruções frias + os 36 sites `UD2` de `LZCNT`/`TZCNT`, com leitura/escrita verificada de `YMM0..YMM15` via `LocateXStateFeature`/`SetXStateFeaturesMask`.
+4. **Page Guards Nativos reabilitados (`VICTORY_NO_PAGE_GUARDS=0`):**
+   - Com a guarda AVX2 adicionada em `crates/victory-gpu/src/safecopy.rs`, o jogo roda nativamente com page guards reais do Windows sem precisar do modo de compatibilidade do SDE.
+
+### Comparativo Medido no Xeon E5-2650 v2 + RX 580 8 GB + 16 GB RAM
+
+| Métrica | Intel SDE (`-hsw`) | Intel SDE (`-ivb`, Codex) | Nativo Xeon (`JOGAR-POLARIS-NATIVO-XEON.bat`, SEM SDE) |
+| :--- | :---: | :---: | :---: |
+| Primeiro quadro renderizado | `58,6 s` | `37,2 s` | **`10,8 s` (5,4× mais rápido)** |
+| Tela de carregamento 60 FPS | ~65 s+ | ~45 s | **`15,8 s` (60,00 FPS / 16,67 ms)** |
+| Menu principal interativo (60 FPS) | vários minutos | — | **`61,0 s` (60,00 FPS, `copy_up = 0,04 MB`)** |
+| Memória do tradutor/emulador | ~5.000 MB (JIT SDE) | ~5.000 MB | **`17,5 MB` (slab W^X em 215 ms)** |
+| Working Set RAM (até menu) | ~9,5–11,8 GB | — | **`3,57 GB` (Private `6,94 GB`)** |
+| Exceções VEH até o menu | N/A (SDE) | N/A (SDE) | **`< 65.536` (zero storms, 0 crashes)** |
+
+### 7.1. Otimizações Pós-Teste em Mundo Aberto (Sessão de 53 min)
+
+Na primeira sessão nativa em mundo aberto (1.643 amostras, pico de **4,63 FPS reais** / `216 ms`, RAM caiu de ~30 GB para ~17 GB), a telemetria apontou 3 gargalos remanescentes em `victory-gpu`, agora resolvidos:
+
+1. **`safecopy.rs` portado para AVX1 128-bit nativo (`VICTORY_SAFE_COPY=1`):**
+   - Substitui `vpmaskmovd`/`ymm` por `vmaskmovps`/`xmm` 128-bit nativos no Ivy Bridge (mantendo `rep movsb`), validado nos 8/8 testes de estresse do `safecopy` no Xeon. Elimina ~35.000 syscalls `ReadProcessMemory`/`NtWriteVirtualMemory` por quadro e reabilita `land.rs` (que gastava `95–124 ms` em `copy_back` e `285 ms` médios em `copy_up`).
+2. **Desativação do `K32EmptyWorkingSet` proativo no modo nativo (`VICTORY_NO_PROACTIVE_WS_TRIM=1`):**
+   - Evita despejos de 5–6 GB da RAM ativa (`9,8 GB → 3,7 GB`) no pagefile em HD 5400 RPM (que causavam picos de `65.800 page faults/s` e travadas de `600–927 ms` no `copy_up`), preservando o trim reativo em caso de `E_OUTOFMEMORY`.
+3. **Polaris Compute Frame Generation 2x + CAS habilitados em 2 planos (Series S):**
+   - [polaris_fg.rs](crates/victory-gpu/src/polaris_fg.rs) + [host.rs](crates/victory-gpu/src/host.rs) agora executam Optical Flow + CAS estritamente no plano de cena 3D (sem HUD) e compõem o plano de interface 1080p nativo via `Composer` em todos os quadros reais e interpolados.
+
+

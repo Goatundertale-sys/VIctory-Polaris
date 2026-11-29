@@ -61,19 +61,27 @@ pub(crate) fn trim_working_set(force: bool) -> bool {
     ok
 }
 
+fn proactive_ws_trim_skipped() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        if std::env::var_os("VICTORY_AGGRESSIVE_WS_TRIM").is_some_and(|v| v == "1") {
+            return false;
+        }
+        crate::watch::no_page_guards()
+            || std::env::var_os("VICTORY_NO_PROACTIVE_WS_TRIM").is_some_and(|v| v == "1")
+    })
+}
+
 /// Only trims the working set under genuine physical RAM exhaustion (`< 384 MiB`),
 /// avoiding periodic `K32EmptyWorkingSet` working-set flushes that otherwise cause
-/// >400k page faults/sec during active 3D gameplay. Under `VICTORY_NO_PAGE_GUARDS=1`
-/// (16 GB SDE hosts with HDD pagefile), proactive `K32EmptyWorkingSet` is skipped
-/// unless `VICTORY_AGGRESSIVE_WS_TRIM=1` so Windows uses gentle LRU paging instead
-/// of dumping the entire active working set to disk (actual `E_OUTOFMEMORY` still
-/// trims via `allocation_error`).
+/// >60k page faults/sec during active 3D gameplay on 16 GB hosts with HDD pagefile.
+/// Skipped when `VICTORY_NO_PAGE_GUARDS=1` or `VICTORY_NO_PROACTIVE_WS_TRIM=1`
+/// (unless `VICTORY_AGGRESSIVE_WS_TRIM=1`); actual `E_OUTOFMEMORY` still trims
+/// via [`allocation_error`].
 pub(crate) fn ensure_physical_headroom() {
     let now = crate::host::coarse_ms();
     let _ = sample_commit(now);
-    if crate::watch::no_page_guards()
-        && std::env::var_os("VICTORY_AGGRESSIVE_WS_TRIM").is_none_or(|v| v != "1")
-    {
+    if proactive_ws_trim_skipped() {
         return;
     }
     let phys = AVAILABLE_PHYS.load(Ordering::Relaxed);
@@ -173,10 +181,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     AVAILABLE_PHYS.store(physical, Ordering::Relaxed);
     AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
-    if physical < 384 * MIB
-        && (!crate::watch::no_page_guards()
-            || std::env::var_os("VICTORY_AGGRESSIVE_WS_TRIM").is_some_and(|v| v == "1"))
-    {
+    if physical < 384 * MIB && !proactive_ws_trim_skipped() {
         let _ = trim_working_set(true);
     }
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);

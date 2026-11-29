@@ -89,6 +89,10 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    if let Some(plan) = &prepared.ivybridge_plan {
+        // SAFETY: just mapped, no title code or threads have run yet.
+        unsafe { crate::ivybridge_manifest::install_runtime_stubs(loaded.base(), &loaded.info, plan) }?;
+    }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -157,7 +161,17 @@ fn map_dll(
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let mut prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    if let Some(rep) = prepared.apply_ivybridge_requested(&path)? {
+        tracing::info!(
+            dll = %name,
+            rewrites = rep.rewrites,
+            bitcounts = rep.bitcounts,
+            stubs = rep.stubs,
+            pairs = rep.pairs,
+            "ivybridge manifest prepared for title DLL"
+        );
+    }
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
@@ -528,6 +542,8 @@ impl LoadedImage {
     /// No title code may be running or run later, and no pointer into the
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
+        crate::ivybridge_emu::unregister_ud2_range(self.base(), self.info.size_of_image as usize);
+        crate::ivybridge_jit::free_slabs_for_image(self.base());
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };

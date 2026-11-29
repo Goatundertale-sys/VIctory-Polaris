@@ -25,6 +25,14 @@
 mod console_insn;
 mod crash;
 pub mod frame_rate;
+mod ivybridge_bit_count;
+#[cfg(windows)]
+mod ivybridge_emu;
+#[cfg(windows)]
+mod ivybridge_jit;
+mod ivybridge_manifest;
+mod ivybridge_rewrite;
+mod ivybridge_x86;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

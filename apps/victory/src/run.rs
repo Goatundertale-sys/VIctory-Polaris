@@ -35,7 +35,8 @@ fn check_cpu_features() -> Result<()> {
     #[cfg(not(target_arch = "x86_64"))]
     let has_avx2 = true;
     let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
-    check_cpu_features_with(has_avx2, skip.as_deref())
+    let ivybridge_native = std::env::var_os("VICTORY_IVYBRIDGE_NATIVE").is_some_and(|v| v == "1");
+    check_cpu_features_with(has_avx2 || ivybridge_native, skip.as_deref())
 }
 
 /// The executable a run was pointed at: the file itself, or, given a folder, the one
@@ -257,6 +258,16 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    if let Some(rep) = prepared.apply_ivybridge_requested(exe)? {
+        println!(
+            "ivybridge      {} in-place AVX1 rewrites, {} bitcount, {} stub, {} pair sites prepared for {}",
+            rep.rewrites,
+            rep.bitcounts,
+            rep.stubs,
+            rep.pairs,
+            exe.display()
+        );
+    }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes

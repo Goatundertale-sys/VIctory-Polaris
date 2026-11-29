@@ -46,33 +46,34 @@ std::arch::global_asm!(
     // rcx destination, rdx what was there, r8 what is to be there, r9 blocks
     // of eight dwords: stores the dwords in which the two differ, and no
     // other byte. eax: whether all could be stored.
+    // Implemented with 128-bit AVX1 (`vmaskmovps` is bit-identical to `vpmaskmovd`
+    // for dword masked stores) so pre-AVX2 CPUs (e.g. Ivy Bridge) run natively.
     "victory_safe_put:",
     "test r9, r9",
     "jz 4f",
-    "vpcmpeqd ymm3, ymm3, ymm3",
+    "add r9, r9",
+    "vpcmpeqd xmm3, xmm3, xmm3",
     "2:",
-    "vmovdqu ymm1, ymmword ptr [r8]",
-    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
-    "vmovmskps eax, ymm2",
-    "cmp eax, 255",
+    "vmovdqu xmm1, xmmword ptr [r8]",
+    "vpcmpeqd xmm2, xmm1, xmmword ptr [rdx]",
+    "vmovmskps eax, xmm2",
+    "cmp eax, 15",
     "je 3f",
-    "vpxor ymm2, ymm2, ymm3",
+    "vpxor xmm2, xmm2, xmm3",
     "victory_safe_put_at:",
-    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
+    "vmaskmovps xmmword ptr [rcx], xmm2, xmm1",
     "victory_safe_put_after:",
     "nop",
     "3:",
-    "add rcx, 32",
-    "add rdx, 32",
-    "add r8, 32",
+    "add rcx, 16",
+    "add rdx, 16",
+    "add r8, 16",
     "dec r9",
     "jnz 2b",
-    "vzeroupper",
     "4:",
     "mov eax, 1",
     "ret",
     "victory_safe_put_failed:",
-    "vzeroupper",
     "xor eax, eax",
     "ret",
     ".globl victory_safe_merge",
@@ -87,39 +88,68 @@ std::arch::global_asm!(
     // is written. rax: the blocks left when a page of title memory could not
     // be read or written (0: all done). The counts: blocks in which the
     // second and third differed, dwords stored in title memory.
+    // Implemented with 128-bit AVX1 using only volatile xmm0..xmm5 + 48 B stack frame.
     "victory_safe_merge:",
+    "sub rsp, 48",
     "xor r10d, r10d",
     "xor r11d, r11d",
     "test r9, r9",
     "jz 6f",
-    "vpcmpeqd ymm5, ymm5, ymm5",
+    "vpcmpeqd xmm5, xmm5, xmm5",
     "2:",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
-    "vpmovmskb eax, ymm1",
-    "cmp eax, -1",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vpcmpeqb xmm1, xmm0, xmmword ptr [r8]",
+    "vmovdqu xmm2, xmmword ptr [rdx + 16]",
+    "vpcmpeqb xmm3, xmm2, xmmword ptr [r8 + 16]",
+    "vpand xmm4, xmm1, xmm3",
+    "vpmovmskb eax, xmm4",
+    "cmp eax, 65535",
     "je 5f",
+    "vmovdqu xmmword ptr [rsp + 32], xmm0",
+    "vmovdqu xmmword ptr [rsp], xmm2",
+    "vmovdqu xmmword ptr [rsp + 16], xmm3",
     "victory_safe_merge_at:",
-    "vmovdqu ymm2, ymmword ptr [rcx]",
-    "vpblendvb ymm3, ymm0, ymm2, ymm1",
-    "vpcmpeqd ymm4, ymm3, ymm2",
-    "vmovmskps eax, ymm4",
-    "xor eax, 255",
-    "jz 4f",
-    "cmp eax, 255",
-    "je 3f",
-    "vpxor ymm4, ymm4, ymm5",
-    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm3",
-    "jmp 7f",
-    "3:",
-    "vmovdqu ymmword ptr [rcx], ymm3",
-    "victory_safe_merge_after:",
-    "7:",
+    "vmovdqu xmm2, xmmword ptr [rcx]",
+    "vpblendvb xmm3, xmm0, xmm2, xmm1",
+    "vpcmpeqd xmm4, xmm3, xmm2",
+    "vmovmskps eax, xmm4",
+    "xor eax, 15",
+    "jz 40f",
+    "cmp eax, 15",
+    "je 30f",
+    "vpxor xmm4, xmm4, xmm5",
+    "vmaskmovps xmmword ptr [rcx], xmm4, xmm3",
+    "jmp 70f",
+    "30:",
+    "vmovdqu xmmword ptr [rcx], xmm3",
+    "70:",
     "popcnt eax, eax",
     "add r11, rax",
-    "4:",
+    "40:",
+    "vmovdqu xmm0, xmmword ptr [rsp]",
+    "vmovdqu xmm1, xmmword ptr [rsp + 16]",
+    "vmovdqu xmm2, xmmword ptr [rcx + 16]",
+    "vpblendvb xmm3, xmm0, xmm2, xmm1",
+    "vpcmpeqd xmm4, xmm3, xmm2",
+    "vmovmskps eax, xmm4",
+    "xor eax, 15",
+    "jz 41f",
+    "cmp eax, 15",
+    "je 31f",
+    "vpxor xmm4, xmm4, xmm5",
+    "vmaskmovps xmmword ptr [rcx + 16], xmm4, xmm3",
+    "jmp 71f",
+    "31:",
+    "vmovdqu xmmword ptr [rcx + 16], xmm3",
+    "victory_safe_merge_after:",
+    "71:",
+    "popcnt eax, eax",
+    "add r11, rax",
+    "41:",
     "inc r10",
-    "vmovdqu ymmword ptr [r8], ymm0",
+    "vmovdqu xmm2, xmmword ptr [rsp + 32]",
+    "vmovdqu xmmword ptr [r8], xmm2",
+    "vmovdqu xmmword ptr [r8 + 16], xmm0",
     "5:",
     "add rcx, 32",
     "add rdx, 32",
@@ -128,11 +158,11 @@ std::arch::global_asm!(
     "jnz 2b",
     "6:",
     "victory_safe_merge_failed:",
-    "vzeroupper",
-    "mov rax, qword ptr [rsp + 40]",
+    "mov rax, qword ptr [rsp + 88]",
     "mov qword ptr [rax], r10",
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
+    "add rsp, 48",
     "ret",
     ".globl victory_safe_changed",
     ".globl victory_safe_changed_at",
@@ -149,13 +179,17 @@ std::arch::global_asm!(
     "jz 3f",
     "2:",
     "victory_safe_changed_at:",
-    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu xmm0, xmmword ptr [rcx]",
+    "vmovdqu xmm1, xmmword ptr [rcx + 16]",
     "victory_safe_changed_after:",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
-    "vpmovmskb eax, ymm1",
-    "cmp eax, -1",
+    "vpcmpeqb xmm2, xmm0, xmmword ptr [rdx]",
+    "vpcmpeqb xmm3, xmm1, xmmword ptr [rdx + 16]",
+    "vpand xmm2, xmm2, xmm3",
+    "vpmovmskb eax, xmm2",
+    "cmp eax, 65535",
     "je 4f",
-    "vmovdqu ymmword ptr [rdx], ymm0",
+    "vmovdqu xmmword ptr [rdx], xmm0",
+    "vmovdqu xmmword ptr [rdx + 16], xmm1",
     "bts qword ptr [r9], r10",
     "4:",
     "add rcx, 32",
@@ -164,11 +198,9 @@ std::arch::global_asm!(
     "cmp r10, r8",
     "jb 2b",
     "3:",
-    "vzeroupper",
     "mov eax, 1",
     "ret",
     "victory_safe_changed_failed:",
-    "vzeroupper",
     "xor eax, eax",
     "ret",
 );
@@ -307,22 +339,22 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_or_si128, _mm_setzero_si128, _mm_testz_si128, _mm_xor_si128};
     /// # Safety
-    /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
-    #[target_feature(enable = "avx2")]
-    unsafe fn blocks(a: *const u8, b: *const u8, n: usize) -> bool {
+    /// [`differ`]'s; the processor has AVX1 / SSE4.1 (as the code above assumes).
+    #[target_feature(enable = "avx")]
+    unsafe fn blocks_avx1(a: *const u8, b: *const u8, n: usize) -> bool {
         let mut at = 0;
         while at < n {
-            let mut any = _mm256_setzero_si256();
+            let mut any = _mm_setzero_si128();
             for k in at..n.min(at + 4) {
                 // SAFETY: block `k`, inside both.
                 let (x, y) = unsafe {
-                    (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
+                    (_mm_loadu_si128(a.add(k * 16).cast::<__m128i>()), _mm_loadu_si128(b.add(k * 16).cast::<__m128i>()))
                 };
-                any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+                any = _mm_or_si128(any, _mm_xor_si128(x, y));
             }
-            if _mm256_testz_si256(any, any) == 0 {
+            if _mm_testz_si128(any, any) == 0 {
                 return true;
             }
             at += 4;
@@ -330,11 +362,11 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
         false
     }
     // SAFETY: the caller's.
-    if unsafe { blocks(a, b, len / 32) } {
+    if unsafe { blocks_avx1(a, b, len / 16) } {
         return true;
     }
     // SAFETY: the bytes behind the blocks.
-    (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
+    (len / 16 * 16..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
 }
 
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
@@ -380,7 +412,15 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_SAFE_COPY").is_none_or(|v| v != "0")
+        // The `victory_safe_*` routines and `differ` use 128-bit AVX1 + POPCNT
+        // (native on Ivy Bridge Xeon and newer).
+        #[cfg(target_arch = "x86_64")]
+        let has_avx = std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("popcnt");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx = false;
+        let on = has_avx
+            && std::env::var_os("VICTORY_SAFE_COPY").is_none_or(|v| v != "0")
             && !crate::watch::no_page_guards();
         if on {
             crate::watch::install();

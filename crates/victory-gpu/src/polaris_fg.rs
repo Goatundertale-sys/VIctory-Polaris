@@ -873,6 +873,9 @@ impl PolarisPresenter {
     }
 
     /// Runs Polaris CAS and/or Native Compute Frame Generation.
+    /// Supports both single-plane (Series X) and two-plane (Series S scene + UI overlay)
+    /// presentation: optical flow and CAS always run strictly on the clean HUD-free `scene_src`,
+    /// then the optional UI overlay plane is composited cleanly onto every presented frame.
     /// Returns `true` if this method handled all swapchain `Present` calls for this rendered frame.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn present_with_polaris<F>(
@@ -884,6 +887,12 @@ impl PolarisPresenter {
         scene_state: D3D12_RESOURCE_STATES,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
+        mut overlay: Option<(
+            &ID3D12Resource,
+            D3D12_RESOURCE_STATES,
+            DXGI_FORMAT,
+            &mut crate::compose::Composer,
+        )>,
         mut draw_overlays: F,
     ) -> bool
     where
@@ -897,6 +906,99 @@ impl PolarisPresenter {
         if !self.ensure_ready(host, width, height, format) {
             return false;
         }
+
+        // Helper: writes `src` (in `src_state`) into `back` (in `PRESENT`), compositing the
+        // optional Series S UI overlay plane if present, leaving `back` in `COPY_DEST` and
+        // restoring `src` to `src_state`.
+        let blit_or_compose = |work: &HostList,
+                               compose_slot: usize,
+                               src: &ID3D12Resource,
+                               src_state: D3D12_RESOURCE_STATES,
+                               back: &ID3D12Resource,
+                               overlay: &mut Option<(
+            &ID3D12Resource,
+            D3D12_RESOURCE_STATES,
+            DXGI_FORMAT,
+            &mut crate::compose::Composer,
+        )>|
+         -> bool {
+            let l = &work.list;
+            // SAFETY: open command list and live D3D12 resources.
+            unsafe {
+                if let Some((over, over_state, over_fmt, composer)) = overlay.as_mut() {
+                    work.keep(*over);
+                    let mut pre = Vec::with_capacity(3);
+                    if src_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(
+                            src,
+                            src_state,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ));
+                    }
+                    if *over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        pre.push(transition(
+                            over,
+                            *over_state,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        ));
+                    }
+                    pre.push(transition(
+                        back,
+                        D3D12_RESOURCE_STATE_PRESENT,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    ));
+                    l.ResourceBarrier(&pre);
+                    if let Err(err) = composer.record(
+                        host,
+                        compose_slot,
+                        l,
+                        [(src, format), (*over, *over_fmt)],
+                        back,
+                        (width, height),
+                    ) {
+                        tracing::warn!(%err, "Polaris two-plane compose failed; falling back");
+                        return false;
+                    }
+                    let mut post = Vec::with_capacity(3);
+                    if src_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(
+                            src,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            src_state,
+                        ));
+                    }
+                    if *over_state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+                        post.push(transition(
+                            over,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                            *over_state,
+                        ));
+                    }
+                    post.push(transition(
+                        back,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ));
+                    l.ResourceBarrier(&post);
+                } else {
+                    l.ResourceBarrier(&[
+                        transition(src, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(
+                            back,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    l.CopyResource(back, src);
+                    l.ResourceBarrier(&[transition(
+                        src,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        src_state,
+                    )]);
+                }
+            }
+            true
+        };
 
         let started = Instant::now();
         let Some(slot_idx) = self.take_work_slot(host) else {
@@ -964,7 +1066,7 @@ impl PolarisPresenter {
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 )]);
 
-                if cas > 0.001 {
+                let (out_tex, out_state) = if cas > 0.001 {
                     l.SetDescriptorHeaps(&[Some(t.heap.clone())]);
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.cas_only);
@@ -972,43 +1074,16 @@ impl PolarisPresenter {
                     l.SetComputeRootDescriptorTable(1, t.gpu_at(srv_base));
                     l.SetComputeRootDescriptorTable(2, t.gpu_at(16));
                     l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
-                    l.ResourceBarrier(&[
-                        transition(
-                            &t.synth,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ),
-                        transition(
-                            &back,
-                            D3D12_RESOURCE_STATE_PRESENT,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        ),
-                    ]);
-                    l.CopyResource(&back, &t.synth);
-                    l.ResourceBarrier(&[transition(
-                        &t.synth,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                    (&t.synth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                 } else {
-                    l.ResourceBarrier(&[
-                        transition(
-                            &t.hist[curr_slot],
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ),
-                        transition(
-                            &back,
-                            D3D12_RESOURCE_STATE_PRESENT,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        ),
-                    ]);
-                    l.CopyResource(&back, &t.hist[curr_slot]);
-                    l.ResourceBarrier(&[transition(
+                    (
                         &t.hist[curr_slot],
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
+                    )
+                };
+                if !blit_or_compose(work, 16 + slot_idx, out_tex, out_state, &back, &mut overlay) {
+                    work.close();
+                    return false;
                 }
                 draw_overlays(work, &back);
                 l.ResourceBarrier(&[transition(
@@ -1157,69 +1232,35 @@ impl PolarisPresenter {
                     l.SetComputeRootDescriptorTable(2, t.gpu_at(16));
                     l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
 
-                    l.ResourceBarrier(&[
-                        transition(
-                            &t.synth,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        ),
-                        transition(
-                            &back,
-                            D3D12_RESOURCE_STATE_PRESENT,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        ),
-                    ]);
-                    l.CopyResource(&back, &t.synth);
-                    l.ResourceBarrier(&[transition(
+                    if !blit_or_compose(
+                        work,
+                        16 + step_slot,
                         &t.synth,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    )]);
+                        &back,
+                        &mut overlay,
+                    ) {
+                        work.close();
+                        return false;
+                    }
                 } else {
                     // Final real rendered frame (`alpha = 1.0`), with optional CAS sharpening + restore `mv` to UAV
-                    if cas > 0.001 {
+                    let (out_tex, out_state) = if cas > 0.001 {
                         l.SetPipelineState(&p.cas_only);
                         l.SetComputeRoot32BitConstants(0, 8, constants_base.as_ptr().cast(), 0);
                         l.SetComputeRootDescriptorTable(1, t.gpu_at(srv_base));
                         l.SetComputeRootDescriptorTable(2, t.gpu_at(16));
                         l.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
-                        l.ResourceBarrier(&[
-                            transition(
-                                &t.synth,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            ),
-                            transition(
-                                &back,
-                                D3D12_RESOURCE_STATE_PRESENT,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                            ),
-                        ]);
-                        l.CopyResource(&back, &t.synth);
-                        l.ResourceBarrier(&[transition(
-                            &t.synth,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        )]);
+                        (&t.synth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     } else {
-                        l.ResourceBarrier(&[
-                            transition(
-                                &t.hist[curr_slot],
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            ),
-                            transition(
-                                &back,
-                                D3D12_RESOURCE_STATE_PRESENT,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                            ),
-                        ]);
-                        l.CopyResource(&back, &t.hist[curr_slot]);
-                        l.ResourceBarrier(&[transition(
+                        (
                             &t.hist[curr_slot],
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        )]);
+                        )
+                    };
+                    if !blit_or_compose(work, 16 + step_slot, out_tex, out_state, &back, &mut overlay) {
+                        work.close();
+                        return false;
                     }
                     l.ResourceBarrier(&[transition(
                         &t.mv,
