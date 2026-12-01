@@ -26,10 +26,19 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 pub(super) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
+const SDR_MODE_720: u32 = 0x0615_c0c0;
+const SDR_MODE_936: u32 = 0x0615_c0d0;
 const SDR_MODE_1080: u32 = 0x0615_c0e0;
 const SDR_MODE_1440: u32 = 0x0615_c0f0;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
+const SDR_TABLE: [(u32, u32, u32); 5] = [
+    (SDR_MODE_720, 1280, 720),
+    (SDR_MODE_936, 1664, 936),
+    (SDR_MODE_1080, 1920, 1080),
+    (SDR_MODE_1440, 2560, 1440),
+    (SDR_MODE, 3840, 2160),
+];
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
 const SCANOUT_SLACK_ASSERT: u32 = 0x0247_af2b;
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
@@ -68,18 +77,22 @@ pub(super) fn prepare_custom(
     mode[..4].copy_from_slice(&out_w.to_le_bytes());
     mode[4..8].copy_from_slice(&out_h.to_le_bytes());
 
-    // The title's SDR mode table holds [1920x1080, 2560x1440, 3840x2160] and picks
-    // the largest matching entry; clamp the 1440p and 1080p entries down when
-    // `out_w x out_h` is smaller so the title truly selects `out_w x out_h`.
-    if out_w < 2560 || out_h < 1440 {
-        let m1440 = field::<16>(image, SDR_MODE_1440)?;
-        m1440[..4].copy_from_slice(&out_w.to_le_bytes());
-        m1440[4..8].copy_from_slice(&out_h.to_le_bytes());
-    }
-    if out_w < 1920 || out_h < 1080 {
-        let m1080 = field::<16>(image, SDR_MODE_1080)?;
-        m1080[..4].copy_from_slice(&out_w.to_le_bytes());
-        m1080[4..8].copy_from_slice(&out_h.to_le_bytes());
+    // The title's SDR mode table holds [720p, 936p, 1080p, 1440p, 2160p] and picks
+    // the largest matching entry; clamp every entry above `out_w x out_h` down so
+    // the title truly caps its output and upscaling target at `out_w x out_h`.
+    for (rva, stock_w, stock_h) in SDR_TABLE {
+        if rva == SDR_MODE {
+            continue;
+        }
+        if out_w < stock_w || out_h < stock_h {
+            let entry = field::<16>(image, rva)?;
+            ensure!(
+                entry[..4] == stock_w.to_le_bytes() && entry[4..8] == stock_h.to_le_bytes(),
+                "unexpected SDR mode table entry at {rva:#x}"
+            );
+            entry[..4].copy_from_slice(&out_w.to_le_bytes());
+            entry[4..8].copy_from_slice(&out_h.to_le_bytes());
+        }
     }
 
     // Two 64 KiB-aligned, tiled RGBA8 scanout buffers (with a 32 MiB floor so
@@ -187,13 +200,18 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
-/// Keeps the Xbox Series S profile (native 1080p output/UI and lighter Series S
-/// quality/memory presets) while steering `RENDERER_SELECTION` away from
-/// renderer 7 (Shipping FSR4 ACO, which fails on Polaris RX 580) to renderer 6
-/// (the title's built-in temporal upscaler). Optionally overrides
-/// `TEMPORAL_SCALE` (default `2/3` = `1280x720 -> 1920x1080`, or e.g. `0.5` =
-/// `960x540 -> 1920x1080`) without touching the UI/SDR mode tables.
-pub(super) fn prepare_series_s_temporal(image: &mut PreparedImage, scale: Option<f32>) -> Result<f32> {
+/// Keeps the Xbox Series S profile (lighter Series S quality/memory presets)
+/// while steering `RENDERER_SELECTION` away from renderer 7 (Shipping FSR4 ACO,
+/// which fails on Polaris RX 580) to renderer 6 (the title's built-in temporal
+/// upscaler). Optionally overrides `TEMPORAL_SCALE` (default `2/3`) and, when
+/// `max_output` is set (e.g. `Some((1280, 720))`), clamps the title's 5-entry
+/// SDR mode table (`720p..2160p`) and Settings viewport so the upscaled output
+/// never exceeds `max_output`, while relaxing the scanout slack `int3` check.
+pub(super) fn prepare_series_s_temporal(
+    image: &mut PreparedImage,
+    scale: Option<f32>,
+    max_output: Option<(u32, u32)>,
+) -> Result<(f32, Option<(u32, u32)>)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "Series S temporal override is only known for the retail build {RETAIL_BUILD}"
@@ -216,7 +234,49 @@ pub(super) fn prepare_series_s_temporal(image: &mut PreparedImage, scale: Option
     } else {
         stock_scale
     };
-    Ok(chosen)
+
+    if let Some((max_w, max_h)) = max_output {
+        ensure!(
+            (256..=3840).contains(&max_w) && (144..=2160).contains(&max_h),
+            "invalid Polaris max output {max_w}x{max_h}"
+        );
+        let top = field::<16>(image, SDR_MODE)?;
+        ensure!(same(&top[..], STOCK_SDR_MODE), "unexpected SDR mode table top entry");
+        top[..4].copy_from_slice(&max_w.to_le_bytes());
+        top[4..8].copy_from_slice(&max_h.to_le_bytes());
+
+        for (rva, stock_w, stock_h) in SDR_TABLE {
+            if rva == SDR_MODE {
+                continue;
+            }
+            if max_w < stock_w || max_h < stock_h {
+                let entry = field::<16>(image, rva)?;
+                ensure!(
+                    entry[..4] == stock_w.to_le_bytes() && entry[4..8] == stock_h.to_le_bytes(),
+                    "unexpected SDR mode table entry at {rva:#x}"
+                );
+                entry[..4].copy_from_slice(&max_w.to_le_bytes());
+                entry[4..8].copy_from_slice(&max_h.to_le_bytes());
+            }
+        }
+
+        // Smaller scanout targets leave >2 MiB unused in the Series S scanout pool;
+        // relax the slack assert (`jbe +1; int3`) so it does not trap at boot.
+        let slack = field::<3>(image, SCANOUT_SLACK_ASSERT)?;
+        ensure!(*slack == [0x76, 0x01, 0xcc], "unexpected scanout slack check");
+        slack[2] = 0x90;
+
+        // Redirect Settings preview viewport load (legacy 3840x2160) to the clamped SDR_MODE.
+        let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
+        ensure!(
+            *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
+            "unexpected Settings viewport size load"
+        );
+        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+        viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    }
+
+    Ok((chosen, max_output))
 }
 
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
@@ -299,14 +359,29 @@ mod tests {
             return;
         };
         let bytes = std::fs::read(path).unwrap();
-        for scale in [None, Some(0.5f32)] {
+        for (scale, max_out) in [
+            (None, None),
+            (Some(0.5f32), None),
+            (Some(0.75f32), Some((1280u32, 720u32))),
+            (Some(0.6667f32), Some((1280u32, 720u32))),
+        ] {
             let mut image = victory_loader::prepare(&bytes).unwrap();
-            let applied = prepare_series_s_temporal(&mut image, scale).unwrap();
+            let (applied, capped) = prepare_series_s_temporal(&mut image, scale, max_out).unwrap();
             assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 6, 0, 0, 0, 0x90, 0x90, 0x90]);
             let expected = scale.unwrap_or(2.0f32 / 3.0);
             assert!((applied - expected).abs() < 1e-6);
+            assert_eq!(capped, max_out);
             assert_eq!(*field::<4>(&mut image, TEMPORAL_SCALE).unwrap(), expected.to_le_bytes());
-            assert!(prepare_series_s_temporal(&mut image, scale).is_err());
+            if let Some((w, h)) = max_out {
+                for (rva, _, _) in SDR_TABLE {
+                    let e = *field::<16>(&mut image, rva).unwrap();
+                    let ew = u32::from_le_bytes(e[..4].try_into().unwrap());
+                    let eh = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                    assert!(ew <= w && eh <= h, "SDR mode at {rva:#x} exceeded cap: {ew}x{eh}");
+                }
+                assert_eq!(*field::<3>(&mut image, SCANOUT_SLACK_ASSERT).unwrap(), [0x76, 0x01, 0x90]);
+            }
+            assert!(prepare_series_s_temporal(&mut image, scale, max_out).is_err());
         }
     }
 }

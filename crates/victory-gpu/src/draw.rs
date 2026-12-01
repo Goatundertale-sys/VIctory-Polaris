@@ -487,6 +487,102 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 }
 
 /// What one title list has set, and what its host list was last given.
+/// Cross-call Polaris mesh-compute batching (`VICTORY_MESH_BATCH=0` disables it).
+fn mesh_batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_BATCH").is_none_or(|v| v != "0"))
+}
+
+fn can_batch_mesh(p: &HostPipeline) -> bool {
+    let Some(f) = p.fallback.as_ref() else {
+        return false;
+    };
+    !f.compute.stages.iter().any(|s| {
+        let t = s.translated();
+        t.stores || t.stores_by_address
+    }) && !p.stages.iter().any(|s| {
+        let t = s.translated();
+        t.stores || t.stores_by_address
+    })
+}
+
+enum PendingMeshKind {
+    Direct {
+        groups: u32,
+        vertices: u32,
+    },
+    Indirect {
+        input_base: u64,
+        input_offset: u32,
+        out_offset: u32,
+        capacity: u32,
+        vertices: u32,
+        count_srv: Option<(u64, u32, u32)>,
+    },
+}
+
+struct PendingMeshItem {
+    pending: std::sync::Arc<crate::pipeline::Pending>,
+    graphics: Vec<Root>,
+    heaps: [usize; 2],
+    slice_va: u64,
+    kind: PendingMeshKind,
+}
+
+/// Copies root arguments from `src` into `dst`, reusing existing heap buffers
+/// inside `dst` and any `Root::Constants(Vec<u32>)` slots to avoid per-draw
+/// heap churn during Polaris cross-call mesh batching.
+fn clone_roots_into(src: &[Root], dst: &mut Vec<Root>) {
+    let common = src.len().min(dst.len());
+    for i in 0..common {
+        match (&src[i], &mut dst[i]) {
+            (Root::Constants(s), Root::Constants(d)) => {
+                d.clear();
+                d.extend_from_slice(s);
+            }
+            (Root::None, d) => *d = Root::None,
+            (Root::Table(v), d) => *d = Root::Table(*v),
+            (Root::View(v), d) => *d = Root::View(*v),
+            (Root::Constants(s), d) => *d = Root::Constants(s.clone()),
+        }
+    }
+    dst.truncate(src.len());
+    for r in &src[common..] {
+        dst.push(r.clone());
+    }
+}
+
+#[derive(Default)]
+struct PendingMeshBatch {
+    records_buf: Option<ID3D12Resource>,
+    records_base_va: u64,
+    records_cap: u64,
+    used_bytes: u64,
+    out_buf: Option<ID3D12Resource>,
+    budget: u64,
+    items: Vec<PendingMeshItem>,
+    /// Recycled root-argument vectors kept across flushes to eliminate per-draw allocations.
+    root_pool: Vec<Vec<Root>>,
+    /// Reusable scratch buffer for indirect converter descriptors.
+    convert_scratch: Vec<crate::mesh_indirect::CrossConvertItem>,
+    /// Reusable scratch flags tracking which items ran Phase B compute.
+    ran_scratch: Vec<bool>,
+}
+
+impl PendingMeshBatch {
+    fn take_roots(&mut self, src: &[Root]) -> Vec<Root> {
+        let mut dst = self.root_pool.pop().unwrap_or_else(|| Vec::with_capacity(src.len()));
+        clone_roots_into(src, &mut dst);
+        dst
+    }
+
+    fn recycle_roots(&mut self, roots: Vec<Root>) {
+        if self.root_pool.len() < 64 {
+            self.root_pool.push(roots);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
@@ -543,6 +639,11 @@ pub(crate) struct State {
     /// While binding the compute stage of a Polaris mesh-compute fallback,
     /// read root arguments from the title's graphics slots.
     fallback_graphics_roots: bool,
+    /// Cross-call Polaris mesh-compute batch: consecutive independent mesh draws
+    /// (both `ExecuteIndirect(MESH)` and direct `DispatchMesh`) share one converter
+    /// pass, one `UAV -> SRV` barrier, and one `SRV -> UAV` barrier across the
+    /// 64 MiB shared scratch buffer while preserving exact draw order.
+    pending_mesh: PendingMeshBatch,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -1170,9 +1271,11 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
     changed
 }
 
-/// Adaptive N-frame pass cadence (`VICTORY_POLARIS_CADENCE=0|1|2` and optional
-/// `VICTORY_POLARIS_CADENCE_HASHES=<16hex>:<N>,...`) for secondary temporal/volume
-/// compute passes whose outputs persist across frames.
+/// Adaptive N-frame pass cadence (`VICTORY_POLARIS_CADENCE=0|1|2|3`, optional
+/// `VICTORY_POLARIS_CADENCE_HASHES=<16hex>:<N>,...`, and `VICTORY_POLARIS_ULTRA_LOW=1`)
+/// for secondary temporal/volume/cloud compute passes whose outputs persist across frames.
+/// Every cadence-throttled shader runs unconditionally on the first two frames it is
+/// encountered so persistent and double-buffered ping-pong volumes initialize cleanly.
 fn polaris_cadence_skip(p: &HostPipeline) -> bool {
     static MODE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static CUSTOM: std::sync::OnceLock<Vec<(String, u64)>> = std::sync::OnceLock::new();
@@ -1182,6 +1285,7 @@ fn polaris_cadence_skip(p: &HostPipeline) -> bool {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     });
+    let ultra_low = crate::pipeline::polaris_ultra_low();
     let custom = CUSTOM.get_or_init(|| {
         std::env::var("VICTORY_POLARIS_CADENCE_HASHES")
             .unwrap_or_default()
@@ -1193,7 +1297,7 @@ fn polaris_cadence_skip(p: &HostPipeline) -> bool {
             })
             .collect()
     });
-    if mode == 0 && custom.is_empty() {
+    if mode == 0 && !ultra_low && custom.is_empty() {
         return false;
     }
     let frame = crate::frame::current();
@@ -1204,15 +1308,46 @@ fn polaris_cadence_skip(p: &HostPipeline) -> bool {
             }
         }
     }
-    if mode >= 1
-        && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-    {
-        let period = if mode >= 2 { 3 } else { 2 };
-        if matches!(role, crate::ambient::Role::Radiance | crate::ambient::Role::Air) {
-            return !frame.is_multiple_of(period);
+    let Some(stage) = p.stages.first() else {
+        return false;
+    };
+    let shader = &stage.shader;
+    let period = if ultra_low && shader.polaris_cadence != 0 {
+        match shader.polaris_cadence {
+            1 => 11, // Volumetric clouds & density shadows (~91% skipped; odd period refreshes ping-pong)
+            2 => 5,  // Volumetric fog & aerial perspective (~80% skipped; odd period refreshes ping-pong)
+            _ => 0,
         }
+    } else if mode >= 1
+        && let Some(role) = shader.ambient
+        && matches!(role, crate::ambient::Role::Radiance | crate::ambient::Role::Air)
+    {
+        match mode {
+            1 => 2,
+            2 => 3,
+            _ => 5,
+        }
+    } else {
+        0
+    };
+    if period < 2 {
+        return false;
     }
-    false
+    // Always let the first 2 frames a throttled shader runs execute so persistent/ping-pong
+    // targets are populated with valid data regardless of how many frames loading took.
+    let first = match shader.polaris_first_frame.compare_exchange(
+        u64::MAX,
+        frame,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => frame,
+        Err(existing) => existing,
+    };
+    if frame < first.saturating_add(2) {
+        return false;
+    }
+    !frame.is_multiple_of(period)
 }
 
 /// [`State::rebinds`]'s counts: of root constants, of the rest.
@@ -1892,6 +2027,11 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
+        self.ensure_targets_for_draw(list);
+        true
+    }
+
+    fn ensure_targets_for_draw(&self, list: &HostList) {
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -1916,7 +2056,6 @@ impl State {
             };
             crate::list::ensure_state(list, self.depth as This, state);
         }
-        true
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -4421,6 +4560,13 @@ impl State {
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && p.fallback.is_some()
         {
+            if mesh_batch_enabled() && can_batch_mesh(p) {
+                if self.enqueue_mesh_direct(list, p, x) {
+                    return;
+                }
+            }
+            self.flush_mesh_batch(list);
+            list.title_call();
             if !self.mesh_compute_draw(list, p, x) {
                 DROPPED.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -4428,6 +4574,8 @@ impl State {
             }
             return;
         }
+        self.flush_mesh_batch(list);
+        list.title_call();
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4535,6 +4683,409 @@ impl State {
         } else {
             &self.graphics
         }
+    }
+
+    /// Flushes any queued Polaris mesh-compute draws (`Direct` and/or `Indirect`)
+    /// in three clean phases — Converter -> Mesh Compute -> Raster — sharing a single
+    /// `UAV -> SRV` and `SRV -> UAV` barrier across the whole batch while preserving
+    /// exact draw order.
+    pub(crate) fn flush_mesh_batch(&mut self, list: &HostList) {
+        if self.pending_mesh.items.is_empty() {
+            list.set_pending_mesh(false);
+            return;
+        }
+        list.set_pending_mesh(false);
+        let records_buf = self.pending_mesh.records_buf.take();
+        let out_buf = self.pending_mesh.out_buf.take();
+        let budget = self.pending_mesh.budget;
+        self.pending_mesh.records_base_va = 0;
+        self.pending_mesh.records_cap = 0;
+        self.pending_mesh.used_bytes = 0;
+        self.pending_mesh.budget = 0;
+        let mut items = std::mem::take(&mut self.pending_mesh.items);
+        let Some(records_buf) = records_buf else {
+            for item in items.drain(..) {
+                self.pending_mesh.recycle_roots(item.graphics);
+            }
+            self.pending_mesh.items = items;
+            return;
+        };
+
+        let saved_graphics = std::mem::take(&mut self.graphics);
+        let saved_heaps = self.heaps;
+        let saved_pipeline = self.pipeline;
+
+        use crate::mesh_indirect as convert;
+        let mut convert_items = std::mem::take(&mut self.pending_mesh.convert_scratch);
+        convert_items.clear();
+        for item in &items {
+            if let PendingMeshKind::Indirect {
+                input_base,
+                input_offset,
+                out_offset,
+                capacity,
+                vertices,
+                count_srv,
+            } = item.kind
+            {
+                convert_items.push(convert::CrossConvertItem {
+                    input_base,
+                    input_offset,
+                    output_offset: out_offset,
+                    capacity,
+                    vertices,
+                    count_srv,
+                });
+            }
+        }
+        let has_indirect = !convert_items.is_empty();
+        let mut converted = false;
+        let mut dispatch_sig = None;
+        let mut draw_sig = None;
+
+        // Phase A: Convert all indirect mesh arguments in one converter pass.
+        if has_indirect
+            && let (Some(conv), Some(ob), Some(ds), Some(dr)) = (
+                convert::converter(),
+                out_buf.as_ref(),
+                host_signature(2, 12),
+                host_signature(0, 16),
+            )
+        {
+            conv.record_cross_batch(list, ob, budget, &convert_items);
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            dispatch_sig = Some(ds);
+            draw_sig = Some(dr);
+            converted = true;
+        }
+
+        // Phase B: Run all mesh-compute dispatches into non-overlapping slices of `records_buf`.
+        let mut ran_compute = std::mem::take(&mut self.pending_mesh.ran_scratch);
+        ran_compute.clear();
+        ran_compute.resize(items.len(), false);
+        let mut any_compute = false;
+        for (i, item) in items.iter_mut().enumerate() {
+            if matches!(item.kind, PendingMeshKind::Indirect { .. }) && !converted {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let Some(p) = crate::pipeline::ready_pending(&item.pending) else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Some(f) = p.fallback.as_ref() else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            std::mem::swap(&mut self.graphics, &mut item.graphics);
+            self.heaps = item.heaps;
+            self.fallback_graphics_roots = true;
+            let bound = self.bind(list, &f.compute, true);
+            self.fallback_graphics_roots = false;
+            std::mem::swap(&mut self.graphics, &mut item.graphics);
+            if !bound {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            // SAFETY: open command list, live compute PSO/root sig, non-overlapping slice in `records_buf`.
+            unsafe {
+                let l = &list.list;
+                l.SetComputeRootUnorderedAccessView(f.output_param, item.slice_va);
+                match item.kind {
+                    PendingMeshKind::Direct { groups, .. } => {
+                        l.Dispatch(groups, 1, 1);
+                    }
+                    PendingMeshKind::Indirect { out_offset, .. } => {
+                        l.ExecuteIndirect(
+                            dispatch_sig.as_ref().unwrap(),
+                            1,
+                            out_buf.as_ref().unwrap(),
+                            u64::from(out_offset),
+                            None,
+                            0,
+                        );
+                    }
+                }
+            }
+            ran_compute[i] = true;
+            any_compute = true;
+        }
+
+        // Phase C: Single UAV -> SRV barrier, then rasterize every draw in exact order.
+        if any_compute {
+            // SAFETY: open command list and live `records_buf`.
+            unsafe {
+                let l = &list.list;
+                l.ResourceBarrier(&[crate::host::transition(
+                    &records_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            }
+            self.mesh_scissor(list, true);
+            // Render targets and depth never change inside a batch (set_targets/set_depth flush first).
+            // When depth is not DEPTH_READ (where per-draw SRV sampling can switch the depth state),
+            // we can ensure target states once instead of per draw.
+            let hoist_targets = self.depth_state != DEPTH_READ;
+            let mut targets_ensured = false;
+            for (i, item) in items.iter_mut().enumerate() {
+                if !ran_compute[i] {
+                    continue;
+                }
+                let Some(p) = crate::pipeline::ready_pending(&item.pending) else {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                let Some(f) = p.fallback.as_ref() else {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                };
+                std::mem::swap(&mut self.graphics, &mut item.graphics);
+                self.heaps = item.heaps;
+                let bound = self.bind(list, p, false);
+                std::mem::swap(&mut self.graphics, &mut item.graphics);
+                if !bound {
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if !hoist_targets || !targets_ensured {
+                    self.ensure_targets_for_draw(list);
+                    targets_ensured = true;
+                }
+                // SAFETY: open command list, live graphics PSO/root sig, `records_buf` in SRV state.
+                unsafe {
+                    let l = &list.list;
+                    l.SetGraphicsRootShaderResourceView(f.input_param, item.slice_va);
+                    match item.kind {
+                        PendingMeshKind::Direct { groups, vertices } => {
+                            l.DrawInstanced(vertices, groups, 0, 0);
+                        }
+                        PendingMeshKind::Indirect { out_offset, .. } => {
+                            l.ExecuteIndirect(
+                                draw_sig.as_ref().unwrap(),
+                                1,
+                                out_buf.as_ref().unwrap(),
+                                u64::from(out_offset) + convert::DRAW_OFFSET,
+                                None,
+                                0,
+                            );
+                        }
+                    }
+                }
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            self.mesh_scissor(list, false);
+            self.set_topology(list, self.topology);
+            // SAFETY: restore `records_buf` (and `out_buf` if converted) to UAV state in one stack barrier.
+            unsafe {
+                let b0 = crate::host::transition(
+                    &records_buf,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                if converted
+                    && let Some(ref ob) = out_buf
+                {
+                    let b1 = crate::host::transition(
+                        ob,
+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    );
+                    list.list.ResourceBarrier(&[b0, b1]);
+                } else {
+                    list.list.ResourceBarrier(&[b0]);
+                }
+            }
+        } else if converted
+            && let Some(ref ob) = out_buf
+        {
+            convert::done(list, ob);
+        }
+
+        for item in items.drain(..) {
+            self.pending_mesh.recycle_roots(item.graphics);
+        }
+        self.pending_mesh.items = items;
+        self.pending_mesh.convert_scratch = convert_items;
+        self.pending_mesh.ran_scratch = ran_compute;
+
+        self.graphics = saved_graphics;
+        self.heaps = saved_heaps;
+        self.pipeline = saved_pipeline;
+    }
+
+    fn enqueue_mesh_direct(&mut self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
+        let f = p.fallback.as_ref().unwrap();
+        if groups == 0 {
+            return true;
+        }
+        let groups = groups.min(65_535);
+        let Some(bytes) = f.layout.allocation(groups) else {
+            return false;
+        };
+        let Some(vertices) = f.layout.primitives.checked_mul(3) else {
+            return false;
+        };
+        let aligned_bytes = bytes.max(256).next_multiple_of(256);
+        let Some((shared_buf, shared_va, shared_cap)) = list.mesh_shared_buffer() else {
+            return false;
+        };
+        if aligned_bytes > shared_cap {
+            return false;
+        }
+        let Some(pending) = crate::pipeline::pending_pipeline(self.pipeline as This) else {
+            return false;
+        };
+
+        if !self.pending_mesh.items.is_empty()
+            && (self.pending_mesh.used_bytes + aligned_bytes > self.pending_mesh.records_cap
+                || self.pending_mesh.items.len() >= 64)
+        {
+            self.flush_mesh_batch(list);
+        }
+        if self.pending_mesh.items.is_empty() {
+            unsettle_indirect(list);
+            self.pending_mesh.records_buf = Some(shared_buf);
+            self.pending_mesh.records_base_va = shared_va;
+            self.pending_mesh.records_cap = shared_cap;
+            self.pending_mesh.used_bytes = 0;
+        }
+        let slice_va = self.pending_mesh.records_base_va + self.pending_mesh.used_bytes;
+        self.pending_mesh.used_bytes += aligned_bytes;
+        let graphics = self.pending_mesh.take_roots(&self.graphics);
+        self.pending_mesh.items.push(PendingMeshItem {
+            pending,
+            graphics,
+            heaps: self.heaps,
+            slice_va,
+            kind: PendingMeshKind::Direct { groups, vertices },
+        });
+        list.set_pending_mesh(true);
+        true
+    }
+
+    fn enqueue_mesh_indirect(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (stride, max): (u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        use crate::mesh_indirect as convert;
+        let f = p.fallback.as_ref().unwrap();
+        if !arguments.is_multiple_of(4) {
+            return false;
+        }
+        let Some(vertices) = f.layout.primitives.checked_mul(3) else {
+            return false;
+        };
+        let Some(capacity) = convert::limits(u64::from(f.layout.bytes()), vertices) else {
+            return false;
+        };
+        let Some(bytes) = f.layout.allocation(capacity) else {
+            return false;
+        };
+        let aligned_bytes = bytes.max(256).next_multiple_of(256);
+        let Some((shared_buf, shared_va, shared_cap)) = list.mesh_shared_buffer() else {
+            return false;
+        };
+        if aligned_bytes > shared_cap {
+            return false;
+        }
+        let total_arg_bytes = u64::from(stride) * u64::from(max);
+        let (Some(_), Some(_), Some(_), Some(input), Some(pending)) = (
+            convert::converter(),
+            host_signature(2, 12),
+            host_signature(0, 16),
+            crate::shadow::find_any(arguments, total_arg_bytes),
+            crate::pipeline::pending_pipeline(self.pipeline as This),
+        ) else {
+            return false;
+        };
+        let count_shadow = match count {
+            Some(at) => {
+                let Some(s) = crate::shadow::find_any(at, 4) else {
+                    return false;
+                };
+                s.refresh(list, at, 4);
+                let Ok(off) = u32::try_from(s.offset(at)) else {
+                    return false;
+                };
+                // SAFETY: live shadow buffer retained through submission.
+                let va = unsafe { s.buffer.GetGPUVirtualAddress() };
+                list.keep(&s.buffer);
+                Some((va, off))
+            }
+            None => None,
+        };
+        let Some(budget) = list.budget() else {
+            return false;
+        };
+        input.refresh(list, arguments, total_arg_bytes);
+        list.keep(&input.buffer);
+        // SAFETY: live shadow buffer retained through submission.
+        let input_base = unsafe { input.buffer.GetGPUVirtualAddress() };
+        let base_offset = input.offset(arguments);
+
+        let mut any_enqueued = false;
+        for rec in 0..max {
+            let Ok(rec_in_off) = u32::try_from(base_offset + u64::from(rec) * u64::from(stride))
+            else {
+                break;
+            };
+            if rec_in_off.checked_add(12).is_none() {
+                break;
+            }
+            let Some((slot_buf, out_off)) = list.mesh_arg_slot() else {
+                break;
+            };
+            let slab_changed = self
+                .pending_mesh
+                .out_buf
+                .as_ref()
+                .is_some_and(|b| b.as_raw() != slot_buf.as_raw());
+            let full = !self.pending_mesh.items.is_empty()
+                && (slab_changed
+                    || self.pending_mesh.used_bytes + aligned_bytes > self.pending_mesh.records_cap
+                    || self.pending_mesh.items.len() >= 64);
+            if full {
+                self.flush_mesh_batch(list);
+            }
+            if self.pending_mesh.items.is_empty() {
+                unsettle_indirect(list);
+                self.pending_mesh.records_buf = Some(shared_buf.clone());
+                self.pending_mesh.records_base_va = shared_va;
+                self.pending_mesh.records_cap = shared_cap;
+                self.pending_mesh.used_bytes = 0;
+            }
+            if self.pending_mesh.out_buf.is_none() {
+                self.pending_mesh.out_buf = Some(slot_buf);
+                self.pending_mesh.budget = budget;
+            }
+            let slice_va = self.pending_mesh.records_base_va + self.pending_mesh.used_bytes;
+            self.pending_mesh.used_bytes += aligned_bytes;
+            let graphics = self.pending_mesh.take_roots(&self.graphics);
+            self.pending_mesh.items.push(PendingMeshItem {
+                pending: pending.clone(),
+                graphics,
+                heaps: self.heaps,
+                slice_va,
+                kind: PendingMeshKind::Indirect {
+                    input_base,
+                    input_offset: rec_in_off,
+                    out_offset: out_off,
+                    capacity,
+                    vertices,
+                    count_srv: count_shadow.map(|(va, off)| (va, off, rec)),
+                },
+            });
+            list.set_pending_mesh(true);
+            any_enqueued = true;
+        }
+        any_enqueued
     }
 
     fn mesh_compute_draw(&mut self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
@@ -5542,6 +6093,9 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH && polaris_cadence_skip(p) {
+            return true;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -5570,11 +6124,18 @@ impl State {
         }
         if kind == MESH && p.fallback.is_some() {
             if crate::mesh_indirect::enabled() && crate::mesh_indirect::shape(kind, stride, max) {
+                if mesh_batch_enabled() && can_batch_mesh(p) {
+                    if self.enqueue_mesh_indirect(list, p, (stride, max), arguments, count) {
+                        return true;
+                    }
+                }
+                self.flush_mesh_batch(list);
                 return self.mesh_compute_indirect(list, p, (stride, max), arguments, count);
             }
             why("unsupported indirect shape for mesh-compute fallback");
             return false;
         }
+        self.flush_mesh_batch(list);
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -6440,5 +7001,41 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+
+    #[test]
+    fn pending_mesh_root_pool_reuses_buffers_and_preserves_values() {
+        use super::{PendingMeshBatch, Root};
+        let mut batch = PendingMeshBatch::default();
+        let first = vec![
+            Root::Table(0x1000),
+            Root::Constants(vec![1, 2, 3, 4]),
+            Root::View(0x2000),
+            Root::None,
+        ];
+        let taken1 = batch.take_roots(&first);
+        assert_eq!(taken1, first);
+        let vec_ptr = taken1.as_ptr();
+        let const_ptr = match &taken1[1] {
+            Root::Constants(v) => v.as_ptr(),
+            _ => unreachable!(),
+        };
+        batch.recycle_roots(taken1);
+        assert_eq!(batch.root_pool.len(), 1);
+
+        let second = vec![
+            Root::Table(0x3000),
+            Root::Constants(vec![9, 8]),
+            Root::View(0x4000),
+        ];
+        let taken2 = batch.take_roots(&second);
+        assert_eq!(taken2, second);
+        assert_eq!(taken2.as_ptr(), vec_ptr, "outer root Vec must be reused from pool");
+        match &taken2[1] {
+            Root::Constants(v) => {
+                assert_eq!(v.as_ptr(), const_ptr, "inner Root::Constants Vec must be reused");
+            }
+            _ => unreachable!(),
+        }
     }
 }

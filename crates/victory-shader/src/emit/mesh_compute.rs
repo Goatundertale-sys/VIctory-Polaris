@@ -25,7 +25,8 @@ pub struct Layout {
 
 impl Layout {
     pub fn vertex_base(self) -> u32 {
-        self.primitives * 12
+        // Packed 4-byte primitive word: i0 | (i1 << 8) | (i2 << 16) | (valid << 24).
+        self.primitives * 4
     }
     pub fn primitive_base(self) -> u32 {
         self.vertex_base() + self.vertices * self.vertex_stride
@@ -86,15 +87,10 @@ pub fn translate(bytes: &[u8]) -> Result<Fallback, ShaderError> {
         .map(|p| super::signature(p.data))
         .transpose()?
         .unwrap_or_default();
-    // Account for mesh_prologue clamping max_vertices/max_primitives to threads when > 32 KiB.
-    let mut max_vertices = ms.max_vertices;
-    let mut max_primitives = ms.max_primitives;
-    if super::container::mesh_output_bytes(&outputs, &prims, max_vertices, max_primitives)
-        > super::container::MESH_OUTPUT_LIMIT
-    {
-        max_vertices = max_vertices.min(ms.threads);
-        max_primitives = max_primitives.min(ms.threads);
-    }
+    // In our mesh-compute lowering, thread `n` writes only vertex `n` and primitive `n`,
+    // so slots past `ms.threads` are provably unreachable and can always be trimmed.
+    let max_vertices = ms.max_vertices.min(ms.threads);
+    let max_primitives = ms.max_primitives.min(ms.threads);
     let layout = Layout {
         vertices: max_vertices,
         primitives: max_primitives,
@@ -103,6 +99,7 @@ pub fn translate(bytes: &[u8]) -> Result<Fallback, ShaderError> {
     };
     if ms.threads == 0
         || layout.vertices == 0
+        || layout.vertices > 255
         || layout.primitives == 0
         || prims.iter().any(|e| e.kind != 0)
     {
@@ -185,11 +182,44 @@ impl Shader {
         );
     }
 
-    pub(super) fn mesh_indices(&mut self, block: usize, primitive: V, indices: [V; 3]) {
-        for (corner, value) in indices.into_iter().enumerate() {
-            let at = self.mesh_address(block, primitive, 12, corner as u32 * 4);
-            self.mesh_word(block, at, value);
-        }
+    /// Marks a primitive slot as culled (`0`) with a single 4-byte store.
+    pub(super) fn mesh_cull_primitive(&mut self, block: usize, primitive: V) {
+        let zero = self.m.i32(0);
+        let at = self.mesh_address(block, primitive, 4, 0);
+        self.mesh_word(block, at, zero);
+    }
+
+    /// Validates once at write time and stores all three 8-bit triangle indices
+    /// plus a validity bit (`bit 24`) in a single 4-byte word (`0` if culled/degenerate).
+    pub(super) fn mesh_indices(
+        &mut self,
+        block: usize,
+        primitive: V,
+        indices: [V; 3],
+        culled: V,
+    ) {
+        use super::bitcode::pred;
+        let eq01 = self.m.cmp(block, pred::EQ, indices[0], indices[1]);
+        let eq02 = self.m.cmp(block, pred::EQ, indices[0], indices[2]);
+        let eq12 = self.m.cmp(block, pred::EQ, indices[1], indices[2]);
+        let dup = self.m.bin(block, Bin::Or, eq01, eq02);
+        let dup = self.m.bin(block, Bin::Or, dup, eq12);
+        let invalid = self.m.bin(block, Bin::Or, culled, dup);
+
+        let sh8 = self.m.i32(8);
+        let sh16 = self.m.i32(16);
+        let valid_flag = self.m.i32(0x0100_0000);
+        let zero = self.m.i32(0);
+
+        let p1 = self.m.bin(block, Bin::Shl, indices[1], sh8);
+        let p2 = self.m.bin(block, Bin::Shl, indices[2], sh16);
+        let packed = self.m.bin(block, Bin::Or, indices[0], p1);
+        let packed = self.m.bin(block, Bin::Or, packed, p2);
+        let packed = self.m.bin(block, Bin::Or, packed, valid_flag);
+        let word = self.m.select(block, invalid, zero, packed);
+
+        let at = self.mesh_address(block, primitive, 4, 0);
+        self.mesh_word(block, at, word);
     }
 
     pub(super) fn mesh_store(
@@ -217,20 +247,20 @@ impl Shader {
     }
 }
 
-fn load(s: &mut Shader, handle: V, address: V) -> V {
+fn load(s: &mut Shader, block: usize, handle: V, address: V) -> V {
     let result = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
     let undef = s.m.undef(s.t.i32);
     let mask = s.m.i8(1);
     let align = s.m.i32(4);
     let r = s.op(
-        s.entry,
+        block,
         "rawBufferLoad.i32",
         Attr::ReadOnly,
         result,
         139,
         &[handle, address, undef, mask, align],
     );
-    s.m.extract(s.entry, r, 0)
+    s.m.extract(block, r, 0)
 }
 
 fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, prims: Vec<SigElement>) -> HostShader {
@@ -257,36 +287,32 @@ fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, prims: Vec<SigElement
     }
     let three = s.m.i32(3);
     let primitive = s.m.bin(b, Bin::UDiv, ids[0], three);
+    let corner = s.m.bin(b, Bin::URem, ids[0], three);
     let record_size = s.m.i32(layout.bytes());
     let record = s.m.bin(b, Bin::Mul, ids[1], record_size);
     let handle = s.root_srv_handle(VERTEX_SRV);
-    let twelve = s.m.i32(12);
-    let at = s.m.bin(b, Bin::Mul, primitive, twelve);
-    let at = s.m.bin(b, Bin::Add, record, at);
-    let max = s.m.i32(layout.vertices);
+    let two = s.m.i32(2);
+    let prim_off = s.m.bin(b, Bin::Shl, primitive, two);
+    let at = s.m.bin(b, Bin::Add, record, prim_off);
+
+    // Single 4-byte packed index fetch: bit 24 marks a valid, in-range, non-degenerate triangle.
+    let packed = load(&mut s, b, handle, at);
     let zero = s.m.i32(0);
-    let mut valid = s.m.bool(true);
-    let mut corners = Vec::new();
-    for k in 0..3 {
-        let k = s.m.i32(k * 4);
-        let addr = s.m.bin(b, Bin::Add, at, k);
-        let v = load(&mut s, handle, addr);
-        let in_range = s.m.cmp(b, super::bitcode::pred::IULT, v, max);
-        valid = s.m.bin(b, Bin::And, valid, in_range);
-        for &previous in &corners {
-            let distinct = s.m.cmp(b, super::bitcode::pred::NE, v, previous);
-            valid = s.m.bin(b, Bin::And, valid, distinct);
-        }
-        corners.push(v);
-    }
-    let corner = s.m.bin(b, Bin::URem, ids[0], three);
-    let one = s.m.i32(1);
-    let first = s.m.cmp(b, super::bitcode::pred::EQ, corner, zero);
-    let second = s.m.cmp(b, super::bitcode::pred::EQ, corner, one);
-    let vertex = s.m.select(b, second, corners[1], corners[2]);
-    let vertex = s.m.select(b, first, corners[0], vertex);
-    // Validate the whole primitive, not just this corner, before pulling vertices.
-    let vertex = s.m.select(b, valid, vertex, zero);
+    let valid_mask = s.m.i32(0x0100_0000);
+    let valid_bit = s.m.bin(b, Bin::And, packed, valid_mask);
+    let valid = s.m.cmp(b, super::bitcode::pred::NE, valid_bit, zero);
+
+    let b_valid = s.m.new_block();
+    let b_culled = s.m.new_block();
+    let b_exit = s.m.new_block();
+    s.m.terminate(b, Term::CondBr(valid, b_valid, b_culled));
+
+    // Valid path: extract only this corner's 8-bit vertex index and pull attributes.
+    let shift = s.m.bin(b_valid, Bin::Shl, corner, three);
+    let shifted = s.m.bin(b_valid, Bin::LShr, packed, shift);
+    let mask_ff = s.m.i32(0xFF);
+    let vertex = s.m.bin(b_valid, Bin::And, shifted, mask_ff);
+
     let nvertex = outputs.len();
     let v_offsets: Vec<u32> = (0..outputs.len()).map(|i| element_offset(&outputs, i)).collect();
     let p_offsets: Vec<u32> = (0..prims.len()).map(|i| element_offset(&prims, i)).collect();
@@ -295,6 +321,10 @@ fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, prims: Vec<SigElement
         .filter_map(|e| e.row)
         .max()
         .map_or(0, |r| r + 1);
+    let zero_f32 = s.m.cast(b_culled, Cast::Bitcast, zero, s.t.f32);
+    let one_bits = s.m.i32(1.0f32.to_bits());
+    let one_f32 = s.m.cast(b_culled, Cast::Bitcast, one_bits, s.t.f32);
+
     for (id, mut e) in outputs.into_iter().chain(prims).enumerate() {
         let is_primitive = id >= nvertex;
         let (idx, stride, offset) = if is_primitive {
@@ -323,35 +353,29 @@ fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, prims: Vec<SigElement
         e.usage = (1 << e.cols) - 1;
         for col in 0..e.cols {
             let k = s.m.i32(stride);
-            let addr = s.m.bin(b, Bin::Mul, idx, k);
-            let addr = s.m.bin(b, Bin::Add, record, addr);
+            let addr = s.m.bin(b_valid, Bin::Mul, idx, k);
+            let addr = s.m.bin(b_valid, Bin::Add, record, addr);
             let k = s.m.i32(offset + u32::from(col) * 4);
-            let addr = s.m.bin(b, Bin::Add, addr, k);
-            let bits = load(&mut s, handle, addr);
-            let empty = s.m.i32(if e.kind == 3 && col == 3 {
-                1.0f32.to_bits()
+            let addr = s.m.bin(b_valid, Bin::Add, addr, k);
+            let bits = load(&mut s, b_valid, handle, addr);
+            let (suffix, value, culled_value) = if e.comp == 9 {
+                let cv = if e.kind == 3 && col == 3 { one_f32 } else { zero_f32 };
+                ("f32", s.m.cast(b_valid, Cast::Bitcast, bits, s.t.f32), cv)
             } else {
-                0
-            });
-            let bits = s.m.select(b, valid, bits, empty);
-            let (suffix, value) = if e.comp == 9 {
-                ("f32", s.m.cast(b, Cast::Bitcast, bits, s.t.f32))
-            } else {
-                ("i32", bits)
+                let cv = if e.kind == 3 && col == 3 { s.m.i32(1.0f32.to_bits()) } else { zero };
+                ("i32", bits, cv)
             };
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
-            s.op(
-                b,
-                &format!("storeOutput.{suffix}"),
-                Attr::NoUnwind,
-                s.t.void,
-                5,
-                &args,
-            );
+            let op_name = format!("storeOutput.{suffix}");
+            let valid_args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), value];
+            s.op(b_valid, &op_name, Attr::NoUnwind, s.t.void, 5, &valid_args);
+            let culled_args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), culled_value];
+            s.op(b_culled, &op_name, Attr::NoUnwind, s.t.void, 5, &culled_args);
         }
         s.outputs.push(e);
     }
-    s.m.terminate(b, Term::Ret);
+    s.m.terminate(b_valid, Term::Br(b_exit));
+    s.m.terminate(b_culled, Term::Br(b_exit));
+    s.m.terminate(b_exit, Term::Ret);
     HostShader {
         stage: HwStage::Vs,
         dxil: s.finish(),
@@ -362,5 +386,79 @@ fn vertex_shader(layout: Layout, outputs: Vec<SigElement>, prims: Vec<SigElement
         root_srvs: vec![VERTEX_SRV],
         root_uavs: vec![],
         root_indexed_views: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_mesh_layout_uses_4_bytes_per_primitive() {
+        let layout = Layout {
+            vertices: 64,
+            primitives: 128,
+            vertex_stride: 32,
+            primitive_stride: 16,
+        };
+        assert_eq!(layout.vertex_base(), 512);
+        assert_eq!(layout.primitive_base(), 512 + 64 * 32);
+        assert_eq!(layout.bytes(), 512 + 64 * 32 + 128 * 16);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn packed_vertex_puller_compiles_on_host_gpu() {
+        let Ok(host) = super::super::host::Host::new(false) else {
+            return;
+        };
+        let layout = Layout {
+            vertices: 64,
+            primitives: 64,
+            vertex_stride: 24,
+            primitive_stride: 4,
+        };
+        let outputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 2,
+                usage: 0x3,
+                half: false,
+            },
+        ];
+        let prims = vec![SigElement {
+            name: "PRIM".into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 0x1,
+            half: false,
+        }];
+        let vs = vertex_shader(layout, outputs, prims);
+        let ps = super::super::host::stub_ps();
+        host.pipeline(&vs, &ps)
+            .expect("packed 4-byte vertex puller PSO must compile cleanly on RX 580");
     }
 }

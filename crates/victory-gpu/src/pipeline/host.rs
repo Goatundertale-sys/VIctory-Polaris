@@ -476,6 +476,8 @@ impl MeshStages {
                 hash: format!("{}-{stage}-fallback", ms.hash),
                 container: Vec::new(),
                 ambient: None,
+                polaris_cadence: 0,
+                polaris_first_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
                 translated: std::sync::OnceLock::from(Some(t)),
                 mesh_compute: std::sync::OnceLock::new(),
             })

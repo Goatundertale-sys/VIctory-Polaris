@@ -5325,7 +5325,13 @@ impl<'a> Lower<'a> {
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
-        if !fits(mesh) {
+        if self.s.mesh_compute {
+            // In mesh-compute lowering, thread n writes only vertex n and primitive n,
+            // so clamping to `threads` eliminates unreachable empty slots and scratch overhead.
+            mesh.max_vertices = mesh.max_vertices.min(threads);
+            mesh.max_primitives = mesh.max_primitives.min(threads);
+            self.s.mesh = Some(mesh);
+        } else if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are
@@ -5366,7 +5372,7 @@ impl<'a> Lower<'a> {
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             if self.s.mesh_compute {
-                self.s.mesh_indices(self.cur, index, [z, z, z]);
+                self.s.mesh_cull_primitive(self.cur, index);
             } else {
                 self.s.op(
                     self.cur,
@@ -13603,13 +13609,13 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
-        }
         if self.s.mesh_compute {
-            self.s.mesh_indices(c, args[0], [args[1], args[2], args[3]]);
+            self.s.mesh_indices(c, flat, indices, culled);
         } else {
+            let mut args = vec![flat];
+            for i in indices {
+                args.push(self.s.m.select(c, culled, z, i));
+            }
             let void = self.s.t.void;
             self.s
                 .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);

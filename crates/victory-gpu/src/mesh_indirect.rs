@@ -176,6 +176,15 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Converter> {
     }
 }
 
+pub(crate) struct CrossConvertItem {
+    pub(crate) input_base: u64,
+    pub(crate) input_offset: u32,
+    pub(crate) output_offset: u32,
+    pub(crate) capacity: u32,
+    pub(crate) vertices: u32,
+    pub(crate) count_srv: Option<(u64, u32, u32)>, // (base_va, offset_bytes, record_idx)
+}
+
 impl Converter {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
@@ -282,6 +291,72 @@ impl Converter {
                     BUDGET,
                     input_offset,
                     output_offset,
+                    count_flag,
+                ];
+                l.SetComputeRoot32BitConstants(0, 6, values.as_ptr().cast(), 0);
+                l.Dispatch(1, 1, 1);
+            }
+            l.ResourceBarrier(&[transition(
+                output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            )]);
+        }
+    }
+
+    /// Cross-call batched converter: binds root signature, PSO, `output`, and `budget`
+    /// ONCE across consecutive `ExecuteIndirect(MESH)` calls, rebinding `input` or
+    /// `count_srv` only when they change, and emitting a single pre-UAV barrier and a
+    /// single `UAV -> INDIRECT_ARGUMENT` barrier for the entire batch.
+    pub(crate) fn record_cross_batch(
+        &self,
+        list: &HostList,
+        output: &ID3D12Resource,
+        budget: u64,
+        items: &[CrossConvertItem],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let l = &list.list;
+        // SAFETY: validated addresses and live resources retained by caller.
+        unsafe {
+            let uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER::default()),
+                },
+            };
+            l.ResourceBarrier(&[uav]);
+            l.SetComputeRootSignature(&self.root);
+            l.SetPipelineState(&self.pso);
+            l.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(3, budget);
+            let mut last_input: u64 = 0;
+            let mut last_count: u64 = 0;
+            for item in items {
+                if item.input_base != last_input {
+                    l.SetComputeRootUnorderedAccessView(1, item.input_base);
+                    last_input = item.input_base;
+                }
+                let count_va = item.count_srv.map_or(item.input_base, |(va, _, _)| va);
+                if count_va != last_count {
+                    l.SetComputeRootShaderResourceView(4, count_va);
+                    last_count = count_va;
+                }
+                let count_flag = match item.count_srv {
+                    Some((_, off_bytes, idx)) => {
+                        0x8000_0000 | (((off_bytes / 4) & 0x007f_ffff) << 8) | (idx & 0xff)
+                    }
+                    None => 0,
+                };
+                let values = [
+                    item.capacity,
+                    item.vertices,
+                    BUDGET,
+                    item.input_offset,
+                    item.output_offset,
                     count_flag,
                 ];
                 l.SetComputeRoot32BitConstants(0, 6, values.as_ptr().cast(), 0);

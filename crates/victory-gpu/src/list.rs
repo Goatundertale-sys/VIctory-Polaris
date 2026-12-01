@@ -239,6 +239,14 @@ pub(crate) fn tables_done(lists: &[This]) {
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_held(this)?;
+    if list.has_pending_mesh() {
+        // SAFETY: the title passes one of our lists.
+        let state = unsafe { &(*this.cast::<List>()).state };
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_mesh_batch(list);
+    }
     list.title_call();
     Some(list)
 }
@@ -451,6 +459,12 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    if current.has_pending_mesh() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_mesh_batch(current);
+    }
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -1951,7 +1965,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::with_state_on(super::host_list_held(this), this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -1965,14 +1979,14 @@ mod state {
     ) {
         super::count_draw();
         if indirect != 0 {
-            with_state(this, |list, s| {
+            super::with_state_on(super::host_list_held(this), this, |list, s| {
                 if !s.execute_indirect(list, (10, 12, 1), indirect, None) {
                     super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             });
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        super::with_state_on(super::host_list_held(this), this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2383,6 +2397,12 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
+        if current.has_pending_mesh() {
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush_mesh_batch(current);
+        }
         let Some(fresh) = fresh_list() else {
             return;
         };

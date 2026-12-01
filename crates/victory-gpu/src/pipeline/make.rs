@@ -56,6 +56,73 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
+fn named_any(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Opt-in Polaris Ultra-Low open-world shader culling (`VICTORY_POLARIS_ULTRA_LOW=1`).
+/// Only leaves out passes that are guaranteed safe without corrupting scene color or
+/// lighting: RT shadow/volumetric passes when BVH is off, secondary planar/mirror
+/// reflection geometry + culling, half-res SSR raymarching (covered by `CS_RayMiss`
+/// + `VICTORY_AMBIENT_SPECULAR`), water volumetric transmission passes, custom cloud
+/// overlay draws, and DOF tile classification.
+pub(crate) fn polaris_ultra_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_POLARIS_ULTRA_LOW").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "Polaris Ultra-Low active (VICTORY_POLARIS_ULTRA_LOW=1): skipping secondary reflection/SSR/RT-shadow/water-volumetric passes and throttling clouds/volumetric fog cadence"
+            );
+        }
+        on
+    })
+}
+
+fn ultra_low_match(shaders: &[Arc<Shader>], bvh_on: bool) -> Option<&'static str> {
+    if !bvh_on {
+        const RT_ONLY: &[&[u8]] = &[
+            b"CS_GenerateShadowMasks_Raytraced",
+            b"CS_RayMiss_Volumetrics",
+            b"CS_IrradianceCache_GenerateShadowTraceArgs",
+        ];
+        if RT_ONLY.iter().any(|p| named(shaders, p)) {
+            return Some("Polaris Ultra-Low: RT shadow/volumetric pass without BVH, left out");
+        }
+    }
+    if named(shaders, b"CS_TransmissionVolumetrics") {
+        return Some("Polaris Ultra-Low: water volumetric transmission pass, left out");
+    }
+    const REFLECT_CULL: &[&[u8]] = &[
+        b"CS_Grass_BatchCullReflect",
+        b"CS_Prop_BatchCullReflect",
+        b"CS_Simple_BatchCullReflect",
+        b"CS_Slod_BatchCullReflect",
+        b"CS_Tree_BatchCullReflect",
+    ];
+    if REFLECT_CULL.iter().any(|p| named(shaders, p)) || named_any(shaders, b"MS_VS_MirrorReflection") {
+        return Some("Polaris Ultra-Low: secondary mirror/planar reflection pass, left out");
+    }
+    const SSR_PASSES: &[&[u8]] = &[
+        b"CS_RayPrePass_Opaque_SSR",
+        b"CS_RayPrePass_Alpha_SSR",
+        b"CS_RayPrePass_Water_SSR",
+        b"CS_ResolveScreenSpace",
+    ];
+    if SSR_PASSES.iter().any(|p| named(shaders, p)) {
+        return Some("Polaris Ultra-Low: screen-space reflection raymarch pass, left out");
+    }
+    if named_any(shaders, b"PS_CloudMap_CustomClouds")
+        || named_any(shaders, b"VS_CloudMap_CustomClouds")
+        || named(shaders, b"CS_DOF2TileClassificationDownsample8x8")
+    {
+        return Some("Polaris Ultra-Low: custom cloud overlay / DOF classifier, left out");
+    }
+    None
+}
+
 /// Shader hashes whose pipelines are left out in every build
 /// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`; `VICTORY_SKIP_PIPELINES` does
 /// the same in diagnostics builds only). The decal heap's
@@ -124,6 +191,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
+    }
+    if polaris_ultra_low() {
+        let bvh_on = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if let Some(why) = ultra_low_match(shaders, bvh_on) {
+            return Some(why);
+        }
     }
     None
 }
@@ -741,5 +814,53 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn polaris_ultra_low_matches_only_safe_secondary_passes() {
+        let mk = |stage: &'static str, name: &[u8]| {
+            vec![Arc::new(Shader {
+                stage,
+                hash: "0123456789abcdef".to_owned(),
+                container: name.to_vec(),
+                ambient: None,
+                polaris_cadence: if stage == "compute" {
+                    super::super::classify_polaris_cadence(name)
+                } else {
+                    0
+                },
+                polaris_first_frame: AtomicU64::new(u64::MAX),
+                translated: OnceLock::new(),
+                mesh_compute: OnceLock::new(),
+            })]
+        };
+
+        // Skipped in Ultra Low (BVH off):
+        assert!(ultra_low_match(&mk("compute", b"CS_GenerateShadowMasks_Raytraced_59d8d235_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("compute", b"sr_tracing:CS_RayMiss_Volumetrics_3c5d8c00_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("compute", b"water_shading:CS_TransmissionVolumetricsTemporal_f782a03c_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("compute", b"InstanceCulling:CS_Grass_BatchCullReflect_c47eb2b0_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("mesh", b"MS_VS_MirrorReflectionPedTransform_3ae25e2a_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("compute", b"sr_tracing:CS_RayPrePass_Opaque_SSR_a80bdf75_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("compute", b"sr_tracing:CS_ResolveScreenSpace_GBufferSSR_ed816b5d_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("pixel", b"PS_CloudMap_CustomClouds_54136e60_Wrapped"), false).is_some());
+        assert!(ultra_low_match(&mk("compute", b"CS_DOF2TileClassificationDownsample8x8_3a39267b_Wrapped"), false).is_some());
+
+        // Never hard-skipped (either core lighting/passthrough or handled via safe cadence):
+        assert!(ultra_low_match(&mk("compute", b"indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"), false).is_none());
+        assert!(ultra_low_match(&mk("compute", b"CS_RayMiss_12345678_Wrapped"), false).is_none());
+        assert!(ultra_low_match(&mk("pixel", b"PS_MotionBlurPassthrough_bbfe6b9f_Wrapped"), false).is_none());
+        assert!(ultra_low_match(&mk("compute", b"CS_CombinedReflections_fcd8420c_Wrapped"), false).is_none());
+        assert!(ultra_low_match(&mk("compute", b"scattering_transmittance_system:CS_CloudDensityField_3821bb39_Wrapped"), false).is_none());
+        assert!(ultra_low_match(&mk("compute", b"scattering_transmittance_system:CS_FogVolumeMixer_c3eab96d_Wrapped"), false).is_none());
+        assert!(ultra_low_match(&mk("compute", b"sky_scattering:CS_AerialPerspectiveVolumes_4ca11bba_Wrapped"), false).is_none());
+
+        // Cadence groups:
+        assert_eq!(super::super::classify_polaris_cadence(b"scattering_transmittance_system:CS_CloudDensityField_3821bb39_Wrapped"), 1);
+        assert_eq!(super::super::classify_polaris_cadence(b"scattering_transmittance_system:CS_ClearCloudPresenceTiles_2c5df1be_Wrapped"), 1);
+        assert_eq!(super::super::classify_polaris_cadence(b"scattering_transmittance_system:CS_DensityShadowMap_7a7c304b_Wrapped"), 1);
+        assert_eq!(super::super::classify_polaris_cadence(b"scattering_transmittance_system:CS_FogVolumeMixer_c3eab96d_Wrapped"), 2);
+        assert_eq!(super::super::classify_polaris_cadence(b"sky_scattering:CS_AerialPerspectiveVolumes_4ca11bba_Wrapped"), 2);
+        assert_eq!(super::super::classify_polaris_cadence(b"indirect_diffuse_lighting:CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"), 0);
     }
 }

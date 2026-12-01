@@ -1353,6 +1353,8 @@ pub(crate) struct HostList {
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
     /// Whether an execution is held back.
     holding: std::sync::atomic::AtomicBool,
+    /// Whether `draw::State` has Polaris mesh-compute draws queued in its cross-call batch.
+    pending_mesh: std::sync::atomic::AtomicBool,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     upscale: std::sync::atomic::AtomicU64,
@@ -4672,6 +4674,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
+                pending_mesh: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -7002,6 +7005,7 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
+        self.pending_mesh.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -7114,6 +7118,14 @@ impl HostList {
     /// The list's run holds its execution back from here on.
     pub(crate) fn hold_indirect(&self) {
         self.holding.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_pending_mesh(&self, on: bool) {
+        self.pending_mesh.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_pending_mesh(&self) -> bool {
+        self.pending_mesh.load(Ordering::Relaxed)
     }
 
     /// Whether any deferred steps or texture state transitions have been
@@ -8540,6 +8552,36 @@ fn submit_split_line(frames: f64) {
         tracing::info!(
             "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=1): {first:.1}, and \
              {again:.1} begun again after a wait for flights"
+        );
+    }
+    // Compact 5-second breakdown on dedicated target `victory_gpu::polaris_submit`
+    // so release logs with default `warn` level can inspect cpu_submit sub-phases.
+    static LAST_POLARIS_SUBMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let prev = LAST_POLARIS_SUBMIT_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 5000
+        && LAST_POLARIS_SUBMIT_MS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            target: "victory_gpu::polaris_submit",
+            total_ms = format_args!("{all:.1}"),
+            watch_ms = format_args!("{:.1}", ms[0]),
+            stale_ms = format_args!("{:.1}", ms[1]),
+            steps_ms = format_args!("{:.1}", ms[2]),
+            refresh_ms = format_args!("{:.1}", ms[6]),
+            copies_fills_ms = format_args!("{:.1}", ms[7]),
+            snapshots_ms = format_args!("{:.1}", ms[3]),
+            card_before_ms = format_args!("{:.1}", ms[4]),
+            send_ms = format_args!("{:.1}", ms[5]),
+            lock_ms = format_args!("{:.1}", ms[11]),
+            card_plan_ms = format_args!("{:.1}", ms[12]),
+            flights_wait_ms = format_args!("{:.1}", ms[13]),
+            heaps_sweep_ms = format_args!("{:.1}", ms[14]),
+            heaps_wait_ms = format_args!("{:.1}", ms[15]),
+            after_ms = format_args!("{after:.1}"),
+            "polaris cpu_submit breakdown per frame"
         );
     }
 }

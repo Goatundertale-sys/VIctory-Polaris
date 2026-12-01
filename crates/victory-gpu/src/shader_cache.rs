@@ -216,7 +216,7 @@ fn cached_mesh_compute(
     (converter.translate)(container)
 }
 
-const MESH_MAGIC: &[u8; 4] = b"VMC2";
+const MESH_MAGIC: &[u8; 4] = b"VMC3";
 
 fn encode_mesh_compute(f: &victory_shader::emit::mesh_compute::Fallback) -> Vec<u8> {
     let cs = encode(&f.compute);

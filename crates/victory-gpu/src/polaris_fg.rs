@@ -47,6 +47,20 @@ impl FgMode {
     }
 }
 
+/// Minimum rendered FPS below which Frame Generation pauses (`VICTORY_POLARIS_FG_MIN_FPS`,
+/// default `1.5`, clamped to `0.3..=10.0`). Lowering to `~0.8` prevents jarring FG-off
+/// drops during brief open-world HDD pagefile stutters while still pausing on real freezes.
+pub fn fg_min_fps() -> f64 {
+    static MIN_FPS: OnceLock<f64> = OnceLock::new();
+    *MIN_FPS.get_or_init(|| {
+        std::env::var("VICTORY_POLARIS_FG_MIN_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(1.5, |v| v.clamp(0.3, 10.0))
+    })
+}
+
 /// Contrast Adaptive Sharpening strength (`0.0` = off, `0.0..=1.0` = active).
 pub fn cas_strength() -> f32 {
     static CAS: OnceLock<f32> = OnceLock::new();
@@ -691,9 +705,9 @@ impl PolarisPresenter {
             POLARIS_FG_MULTIPLIER.store(1, Ordering::Relaxed);
             return 1;
         }
-        // Auto-disable FG only during loading stalls / freezes (< 1.5 FPS).
+        // Auto-disable FG only during loading stalls / freezes (< VICTORY_POLARIS_FG_MIN_FPS).
         let base_fps = 1000.0 / self.ema_dt_ms.max(1.0);
-        if base_fps < 1.5 {
+        if base_fps < fg_min_fps() {
             POLARIS_FG_MULTIPLIER.store(1, Ordering::Relaxed);
             return 1;
         }
@@ -729,6 +743,7 @@ impl PolarisPresenter {
                 Ok(p) => {
                     tracing::info!(
                         fg_mode = ?FgMode::from_env(),
+                        fg_min_fps = fg_min_fps(),
                         cas = cas_strength(),
                         "Polaris Compute Frame Generation & CAS pipelines ready"
                     );

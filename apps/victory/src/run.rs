@@ -237,13 +237,28 @@ pub fn run(
         let scale = std::env::var("VICTORY_SERIES_S_SCALE")
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok());
-        let applied = native_1440p::prepare_series_s_temporal(&mut prepared, scale)
+        let max_output = parse_wh("VICTORY_POLARIS_MAX_OUTPUT")
+            .or_else(|| parse_wh("VICTORY_SERIES_S_MAX_OUTPUT"));
+        let (applied, capped) = native_1440p::prepare_series_s_temporal(&mut prepared, scale, max_output)
             .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
         let tag = (applied * 10000.0).round() as u32;
-        println!(
-            "display        Series S native 1080p UI, temporal renderer 6 (FSR4 bypassed, scale {applied:.4})"
-        );
-        cfg.cache_subdir(&format!("images/series-s-temporal-{tag}"))?
+        if let Some((max_w, max_h)) = capped {
+            // SAFETY: nothing else runs yet; the console display mode query reads this later.
+            unsafe {
+                std::env::set_var("VICTORY_DISPLAY_MODE", format!("{max_w}x{max_h}"));
+            }
+            let scene_w = (max_w as f32 * applied).round() as u32;
+            let scene_h = (max_h as f32 * applied).round() as u32;
+            println!(
+                "display        Series S max {max_w}x{max_h} output, scene {scene_w}x{scene_h} -> {max_w}x{max_h} temporal renderer 6 (FSR4 bypassed, scale {applied:.4})"
+            );
+            cfg.cache_subdir(&format!("images/series-s-temporal-{max_w}x{max_h}-{tag}"))?
+        } else {
+            println!(
+                "display        Series S native 1080p UI, temporal renderer 6 (FSR4 bypassed, scale {applied:.4})"
+            );
+            cfg.cache_subdir(&format!("images/series-s-temporal-{tag}"))?
+        }
     } else if let Some(mode) = upscaler {
         match native_1440p::prepare_upscaler(&mut prepared, mode) {
             Ok(()) => {

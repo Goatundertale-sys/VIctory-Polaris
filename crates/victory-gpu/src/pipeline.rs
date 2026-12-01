@@ -64,10 +64,58 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Preclassified Polaris Ultra-Low cadence group (`0` = normal,
+    /// `1` = volumetric clouds & density shadows, `2` = volumetric fog & aerial perspective).
+    #[cfg(windows)]
+    pub(crate) polaris_cadence: u8,
+    /// First title frame that executed this cadence-throttled shader (`u64::MAX` until seen),
+    /// ensuring the first two frames always run to initialize persistent/ping-pong volumes.
+    #[cfg(windows)]
+    pub(crate) polaris_first_frame: std::sync::atomic::AtomicU64,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     #[cfg(windows)]
     pub(crate) mesh_compute: OnceLock<Option<host::MeshStages>>,
+}
+
+/// Classifies compute shaders whose persistent volume/cloud outputs can be
+/// updated on a reduced N-frame cadence under `VICTORY_POLARIS_ULTRA_LOW=1`.
+#[cfg(windows)]
+pub(crate) fn classify_polaris_cadence(container: &[u8]) -> u8 {
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    // Group 1: Slow-moving volumetric clouds and cloud/density shadow maps.
+    const CLOUDS: &[&[u8]] = &[
+        b"CS_ClearCloudPresenceTiles",
+        b"CS_CloudDensityField",
+        b"CS_CloudMap_",
+        b"CS_CloudMultiScatteringCache",
+        b"CS_FarScatter_CloudLights",
+        b"CS_FarScatter_NoCloudLights",
+        b"CS_DensityShadow",
+    ];
+    if CLOUDS.iter().any(|p| has(p)) {
+        return 1;
+    }
+    // Group 2: Frustum volumetric fog / aerial perspective / inscattering volumes.
+    const VOLUMETRICS: &[&[u8]] = &[
+        b"CS_ClearScatteringTransmittanceVolumes",
+        b"CS_ClearFogVolumeGridTexture",
+        b"CS_FogVolumeMixer",
+        b"CS_WorldSpaceFogVolumeClusters",
+        b"CS_AerialPerspectiveVolumes",
+        b"CS_ProcessScatteringVolume",
+        b"CS_ProcessTransmittanceVolume",
+        b"CS_GenerateLightImportanceSampleVolume",
+        b"CS_GeneratePrecisionVolume",
+        b"CS_ResolveVolumetrics",
+        b"CS_CalculateFireVolumes",
+        b"CS_ApplyDiffusionInScattering",
+        b"CS_IndirectApplyDiffusionInScattering",
+    ];
+    if VOLUMETRICS.iter().any(|p| has(p)) {
+        return 2;
+    }
+    0
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +166,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                polaris_cadence: if stage == "compute" {
+                    classify_polaris_cadence(bytes)
+                } else {
+                    0
+                },
+                #[cfg(windows)]
+                polaris_first_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -506,6 +562,21 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Owned reference to a title pipeline's [`make::Pending`] entry so deferred
+/// Polaris mesh-compute batches keep the compiled host pipeline alive until flush.
+#[cfg(windows)]
+pub(crate) fn pending_pipeline(this: This) -> Option<Arc<make::Pending>> {
+    if this.is_null() {
+        return None;
+    }
+    Some(pipeline(this).host.clone())
+}
+
+#[cfg(windows)]
+pub(crate) fn ready_pending(p: &Arc<make::Pending>) -> Option<&host::HostPipeline> {
+    make::ready(p)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
@@ -817,6 +888,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) use make::{Pending, polaris_ultra_low};
 #[cfg(windows)]
 pub(crate) mod samplers;
 
